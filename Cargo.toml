@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# ---- internal crates ----
+xh-domain = { path = "crates/domain" }
+xh-protocol = { path = "crates/protocol" }
+xh-storage = { path = "crates/storage" }
+xh-session-keeper = { path = "crates/session-keeper" }
+xh-delivery = { path = "crates/delivery" }
+xh-notifier = { path = "crates/notifier" }
+xh-responder = { path = "crates/responder" }
+xh-supervisor = { path = "crates/supervisor" }
+
+# ---- async runtime ----
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+futures = "0.3"
+
+# ---- serialization / config ----
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+figment = { version = "0.10", features = ["toml", "env"] }
+dotenvy = "0.15"
+clap = { version = "4", features = ["derive", "env"] }
+
+# ---- errors / logging ----
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+# ---- security ----
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+zeroize = "1"
+
+# ---- database ----
+# 通过 DbPool 枚举按 DATABASE_URL 路由到 SqlitePool（WAL + BEGIN IMMEDIATE）或 PgPool。
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "postgres",
+    "migrate",
+    "macros",
+] }
+
+# ---- network ----
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "cookies",
+    "socks",
+    "gzip",
+] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = [
+    "connect",
+    "rustls-tls-webpki-roots",
+] }
+tokio-socks = "0.5"
+url = "2"
+
+# ---- cache / rate-limit ----
+dashmap = "6"
+governor = "0.8"
+moka = { version = "0.12", features = ["future"] }
+
+# ---- web / http ----
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+
+# ---- misc ----
+regex = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+# 注意：不要设置 panic = "abort"。单个账号 Actor panic 时需要由 supervisor
+# 通过 JoinHandle 捕获并重启，abort 会让整个进程退出、破坏账号隔离。

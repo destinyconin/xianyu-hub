@@ -1,0 +1,19 @@
+[package]
+name = "xh-storage"
+description = "数据库连接池（SQLite WAL / PostgreSQL）、自动迁移与事务锁辅助"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+xh-domain.workspace = true
+tokio.workspace = true
+tempfile.workspace = true

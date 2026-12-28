@@ -1,0 +1,43 @@
+[package]
+name = "xianyu-hub"
+description = "闲鱼多账号自动化管理工具服务端入口（Axum REST/WS 管理后台、全模块装配与优雅停机）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+xh-protocol.workspace = true
+xh-storage.workspace = true
+xh-session-keeper.workspace = true
+xh-delivery.workspace = true
+xh-responder.workspace = true
+xh-notifier.workspace = true
+xh-supervisor.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+dotenvy.workspace = true
+figment.workspace = true
+futures.workspace = true
+hex.workspace = true
+moka.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

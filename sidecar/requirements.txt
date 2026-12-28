@@ -1,0 +1,4 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+# 优先推荐使用 patchright，亦可直接使用 playwright：
+playwright>=1.49.0

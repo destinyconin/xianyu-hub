@@ -1,0 +1,20 @@
+[package]
+name = "xh-session-keeper"
+description = "登录态保活与 Cookie 续期抽象（手动粘贴 / 外部 Patchright·Playwright Sidecar RPC）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+xh-protocol.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

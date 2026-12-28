@@ -1,0 +1,8 @@
+/target
+/data
+.git
+.env
+config.toml
+*.db
+*.db-wal
+*.db-shm

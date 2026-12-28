@@ -1,0 +1,58 @@
+# ==============================================================================
+# 闲鱼多账号自动化管理工具（xianyu-hub）Docker Compose 编排
+#
+# 1. 默认单机零依赖启动（SQLite WAL）：
+#    cp .env.example .env    # 填写 MASTER_KEY 与 ADMIN_TOKEN
+#    docker compose up -d --build
+#
+# 2. 大规模多账号切换至 PostgreSQL：
+#    在 .env 中将 DATABASE_URL 改为 postgres://xianyu:xianyu@postgres:5432/xianyu_hub
+#    docker compose --profile postgres up -d --build
+# ==============================================================================
+services:
+  xianyu-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xianyu-hub
+    restart: unless-stopped
+    # 留足优雅停机窗口：等待在途自动发货事务完成与 WS 断连
+    stop_grace_period: 35s
+    env_file:
+      - .env
+    environment:
+      XIANYU_SERVER__BIND_ADDR: 0.0.0.0:8080
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///data/xianyu-hub.db}
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+      # 如需挂载自定义 config.toml 或前端静态包，取消下面注释：
+      # - ./config.toml:/app/config.toml:ro
+      # - ./web/dist:/app/static:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: xianyu-hub-pg
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-xianyu}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-xianyu_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-xianyu_hub}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-xianyu} -d ${POSTGRES_DB:-xianyu_hub}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_data:

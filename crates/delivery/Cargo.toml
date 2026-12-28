@@ -1,0 +1,29 @@
+[package]
+name = "xh-delivery"
+description = "自动卡密发货引擎：三种发货源、确认语句防刷、事务锁防重发、后台补偿轮询器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+xh-protocol.workspace = true
+xh-storage.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

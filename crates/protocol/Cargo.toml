@@ -1,0 +1,28 @@
+[package]
+name = "xh-protocol"
+description = "闲鱼协议抽象层：XianyuProtocol Trait、标准化事件、Mock 适配器与 Web 客户端骨架"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+tokio-socks.workspace = true
+url.workspace = true
+base64.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

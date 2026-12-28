@@ -1,0 +1,26 @@
+[package]
+name = "xh-notifier"
+description = "统一告警通知模块：Bark / 飞书 / 钉钉 / 企业微信 / Webhook，含去重抑制与数据库审计"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+xh-delivery.workspace = true
+xh-storage.workspace = true
+async-trait.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true

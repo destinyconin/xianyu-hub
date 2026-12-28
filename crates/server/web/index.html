@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>xianyu-hub · 闲鱼多账号自动化管理后台</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 侧边栏 -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">XH</div>
+        <div class="brand-info">
+          <div class="brand-name">xianyu-hub</div>
+          <div class="brand-sub">多账号自动发卡 &amp; 智能客服</div>
+        </div>
+      </div>
+
+      <div class="ws-pill" id="ws-pill" title="实时 WebSocket 推送状态">
+        <span class="dot dot-muted" id="ws-dot"></span>
+        <span id="ws-label">WS 未连接</span>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">◈</span>
+          <span>仪表盘</span>
+          <span class="nav-badge hidden" id="badge-alerts">0</span>
+        </button>
+        <button class="nav-item" data-view="accounts">
+          <span class="nav-icon">◎</span>
+          <span>账号管理</span>
+          <span class="nav-badge badge-danger hidden" id="badge-risk">0</span>
+        </button>
+        <button class="nav-item" data-view="cards">
+          <span class="nav-icon">▤</span>
+          <span>卡密仓库</span>
+          <span class="nav-badge badge-warn hidden" id="badge-lowstock">0</span>
+        </button>
+        <button class="nav-item" data-view="rules">
+          <span class="nav-icon">✦</span>
+          <span>自动回复 &amp; AI</span>
+        </button>
+        <button class="nav-item" data-view="orders">
+          <span class="nav-icon">☰</span>
+          <span>订单与发货</span>
+          <span class="nav-badge badge-danger hidden" id="badge-orders">0</span>
+        </button>
+        <button class="nav-item" data-view="mock">
+          <span class="nav-icon">⚡</span>
+          <span>Mock 调试台</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a class="footer-link" href="/openapi.json" target="_blank" rel="noopener">OpenAPI 文档 ↗</a>
+        <div class="footer-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-theme" title="切换浅色/深色主题">切换主题</button>
+          <button class="btn btn-ghost btn-sm" id="btn-token" title="修改或清除 ADMIN_TOKEN">鉴权 Token</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-ghost btn-sm mobile-menu-btn" id="btn-menu">☰</button>
+          <div>
+            <h1 class="page-title" id="page-title">仪表盘</h1>
+            <div class="page-sub" id="page-sub">系统运行状态、实时发卡统计与告警总览</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="meta-chip" id="server-meta">就绪</span>
+          <button class="btn btn-secondary btn-sm" id="btn-refresh">↻ 刷新数据</button>
+        </div>
+      </header>
+
+      <main class="content" id="content">
+        <div class="loading-box">正在加载控制台数据...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 通用弹窗容器 -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal" id="modal-box" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title" id="modal-title">标题</h2>
+        <button class="btn btn-ghost btn-sm" id="modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- 首次打开 / 401 鉴权弹窗 -->
+  <div class="modal-backdrop hidden" id="auth-backdrop">
+    <div class="modal modal-sm" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">管理后台鉴权（ADMIN_TOKEN）</h2>
+      </div>
+      <form id="auth-form">
+        <div class="modal-body">
+          <p class="help-text">
+            请输入服务端环境变量 <code>ADMIN_TOKEN</code>，保存至浏览器 <code>localStorage</code> 后所有接口请求将自动携带 <code>Authorization: Bearer &lt;token&gt;</code>。
+          </p>
+          <div class="field">
+            <label for="auth-token-input">ADMIN_TOKEN</label>
+            <input
+              id="auth-token-input"
+              type="password"
+              autocomplete="off"
+              placeholder="粘贴您的管理后台 Token"
+            />
+          </div>
+          <div class="auth-error hidden" id="auth-error"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="auth-skip-btn">本地无鉴权跳过</button>
+          <button type="submit" class="btn btn-primary" id="auth-submit-btn">验证并保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 实时 Toast 通知 -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

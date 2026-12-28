@@ -1,0 +1,30 @@
+[package]
+name = "xh-supervisor"
+description = "多账号 Actor 调度中心：独立代理/限流/随机延时、指数退避重连、风控熔断与优雅停机"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xh-domain.workspace = true
+xh-protocol.workspace = true
+xh-storage.workspace = true
+xh-delivery.workspace = true
+xh-responder.workspace = true
+xh-notifier.workspace = true
+async-trait.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+governor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
