@@ -35,8 +35,8 @@ BrandingText "${APP_NAME} yu ·v${APP_VERSION}"
 ; ----------------------------------------------------------------------------
 ; Modern UI 2 Settings
 ; ----------------------------------------------------------------------------
-!define MUI_ICON "${__FILEDIR__}/app.ico"
-!define MUI_UNICON "${__FILEDIR__}/app.ico"
+!define MUI_ICON "app.ico"
+!define MUI_UNICON "app.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME} 本地版"
 !define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n• 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n• 仅注册与登录认证连接中心服务器（需管理员邀请码）；$\r$\n• 支持运行环境自动检测与缺失工具一键下载安装。$\r$\n$\r$\n点击「下一步」继续安装。"
