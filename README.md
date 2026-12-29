@@ -17,7 +17,7 @@
 - **6 层责任链智能客服**：人工接管冷却（默认 30 分钟）→ 发货确认词拦截 → 商品专属规则 → 商品级/全局关键词与正则 → OpenAI 兼容 LLM + 轻量 RAG（带单会话轮次上限）→ 默认兜底回复。
 - **风控熔断与多渠道告警**：Cookie 失效 / 滑块 / 人脸 / 连续报错达阈值立即置为 `RiskPaused`、断开 WS，并经由 Bark / 飞书 / 钉钉 / 企业微信 / 通用 Webhook 推送告警。
 - **静态加密与多用户邀请制**：Cookie、代理密码、未发卡密与外部密钥经 HKDF + AES-256-GCM（字段级 AAD）静态加密；支持管理员发放邀请码注册、多用户资源隔离与实时会话吊销。
-- **Windows 本地安装版 EXE（`XianyuHub-Setup-v0.1.0.exe`）**：
+- **Windows 本地安装版 EXE（`XianyuHub-Setup-v0.1.1.exe`）**：
   - **100% 本地数据存储**：所有账号 Cookie、商品、卡密、订单流水、规则与加密主密钥均保存在用户本机 `%LOCALAPPDATA%\XianyuHub\data`，绝不上传业务数据；
   - **中心邀请码注册与鉴权**：仅邀请码注册与账号认证通过 HTTPS 连接中心服务器（默认 `https://yubot.xxbot.org`）；新电脑首次打开直达「邀请码注册」页，凭管理员邀请码注册后再登录进入本地系统；
   - **本地运行环境自检与一键安装**：自动检测浏览器、Python 3、本地闲鱼扫码组件与可选 Playwright 内核，缺失时支持一键下载安装（免管理员权限，安装后无需重启立即热启用扫码登录）。
@@ -50,7 +50,7 @@ xianyu-hub/
 
 ### 1. Windows 本地安装版（推荐个人电脑直接使用）
 
-1. 从 Releases 下载并运行 `XianyuHub-Setup-v0.1.0.exe`；
+1. 从 Releases 下载并运行 `XianyuHub-Setup-v0.1.1.exe`；
 2. 安装完成后双击桌面「Xianyu Hub」图标启动（自动以独立应用窗口打开）；
 3. 首次打开进入「邀请码注册」页，输入中心服务器管理员提供的邀请码完成注册；
 4. 注册完成后使用账号密码登录进入本地控制台；
@@ -60,7 +60,7 @@ xianyu-hub/
 
 ```bash
 docker build -f desktop/Dockerfile.windows --output type=local,dest=./dist .
-# 产物输出至 ./dist/XianyuHub-Setup-v0.1.0.exe 与 ./dist/SHA256SUMS.txt
+# 产物输出至 ./dist/XianyuHub-Setup-v0.1.1.exe 与 ./dist/SHA256SUMS.txt
 ```
 
 ### 2. VPS 服务端 Docker Compose 部署

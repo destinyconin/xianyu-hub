@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
-# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.0.exe）
+# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.1.exe）
 # 用法：
 #   docker build -f desktop/Dockerfile.windows --output type=local,dest=./dist .
 # ==============================================================================
 FROM rust:1-bookworm AS win-builder
 
-ARG APP_VERSION=0.1.0
+ARG APP_VERSION=0.1.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-mingw-w64-x86-64 \
@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && \
     cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub.exe /out/xianyu-hub.exe && \
     cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub-desktop.exe /out/xianyu-hub-desktop.exe && \
-    makensis -V3 \
+    makensis -V3 -INPUTCHARSET UTF8 \
         -DAPP_VERSION=${APP_VERSION} \
         -DDIST_BIN_DIR=/out \
         -DOUT_FILE=/out/XianyuHub-Setup-v${APP_VERSION}.exe \

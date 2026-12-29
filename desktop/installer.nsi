@@ -1,4 +1,4 @@
-; ============================================================================
+﻿; ============================================================================
 ; Xianyu Hub Windows Desktop Local Edition — NSIS Unicode Installer Script
 ; ============================================================================
 Unicode True
@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "0.1.1"
 !endif
 
 !ifndef DIST_BIN_DIR
@@ -39,7 +39,7 @@ BrandingText "${APP_NAME} yu ·v${APP_VERSION}"
 !define MUI_UNICON "app.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME} 本地版"
-!define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n• 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n• 仅注册与登录认证连接中心服务器（需管理员邀请码）；$\r$\n• 支持运行环境自动检测与缺失工具一键下载安装。$\r$\n$\r$\n点击「下一步」继续安装。"
+!define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n- 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n- 仅注册与登录认证连接中心服务器（需管理员邀请码）；$\r$\n- 启动后将在您的默认浏览器打开本地控制台，支持缺失工具一键安装。$\r$\n$\r$\n点击「下一步」继续安装。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${APP_NAME}"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\使用说明.txt"
@@ -71,6 +71,12 @@ Section "主程序与本地运行组件（必选）" SecCore
   Pop $1
   Sleep 500
 
+  ; 彻底清理旧版本遗留的开始菜单目录（含早期诊断快捷方式）与废弃的独立浏览器配置目录
+  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\${APP_NAME}.lnk"
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  RMDir /r "$LOCALAPPDATA\XianyuHub\browser-profile"
+
   SetOutPath "$INSTDIR"
   File "${DIST_BIN_DIR}\${APP_CORE_EXE}"
   File "${DIST_BIN_DIR}\${APP_EXE}"
@@ -84,12 +90,8 @@ Section "主程序与本地运行组件（必选）" SecCore
   ; 重置工作目录到安装根目录，确保桌面与开始菜单快捷方式的「起始位置」正确
   SetOutPath "$INSTDIR"
 
-  ; 创建桌面快捷方式与开始菜单快捷方式（使用蓝色小鱼应用图标）
-  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\命令行诊断模式.lnk" "$INSTDIR\${APP_CORE_EXE}" "desktop" "$INSTDIR\app.ico" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\使用说明.lnk" "$INSTDIR\使用说明.txt"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+  ; 仅创建单一干净的开始菜单快捷方式与桌面快捷方式，避免开始菜单出现多个重复图标
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
 
   ; 生成卸载程序并写入 Windows「应用和功能」注册表
@@ -107,6 +109,9 @@ Section "主程序与本地运行组件（必选）" SecCore
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+
+  ; 通知 Windows 资源管理器与开始菜单立即刷新图标缓存，显示最新蓝色小鱼图标
+  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 ; ----------------------------------------------------------------------------
@@ -122,6 +127,7 @@ Section "Uninstall"
   Sleep 500
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
 
   Delete "$INSTDIR\${APP_EXE}"
@@ -149,4 +155,5 @@ Section "Uninstall"
 
   done_cleanup:
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
+  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd

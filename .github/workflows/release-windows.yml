@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.0)"
+        description: "Release version (without leading v, e.g. 0.1.1)"
         required: false
-        default: "0.1.0"
+        default: "0.1.1"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           } else {
             $v = "${{ inputs.version }}"
           }
-          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.1.0" }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.1.1" }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Setup Rust toolchain
@@ -102,9 +102,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
           Copy-Item target\release\xianyu-hub.exe (Join-Path $distDir "xianyu-hub.exe")
           Copy-Item target\release\xianyu-hub-desktop.exe (Join-Path $distDir "xianyu-hub-desktop.exe")
+          # 校验 NSIS 脚本带有 UTF-8 BOM，避免中文安装界面乱码
+          $bom = [System.IO.File]::ReadAllBytes((Join-Path $PWD "desktop\installer.nsi"))[0..2]
+          if ($bom[0] -ne 0xEF -or $bom[1] -ne 0xBB -or $bom[2] -ne 0xBF) {
+            throw "desktop\installer.nsi is missing UTF-8 BOM (EF BB BF)"
+          }
           $ver = "${{ steps.ver.outputs.version }}"
           $outExe = Join-Path $distDir "XianyuHub-Setup-v$ver.exe"
-          & $makensis /V3 `
+          & $makensis /V3 /INPUTCHARSET UTF8 `
             "/DAPP_VERSION=$ver" `
             "/DDIST_BIN_DIR=$distDir" `
             "/DOUT_FILE=$outExe" `

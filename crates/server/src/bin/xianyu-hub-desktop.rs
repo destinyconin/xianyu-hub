@@ -24,12 +24,11 @@ fn main() {
     let data_dir = root_dir.join("data");
     let logs_dir = data_dir.join("logs");
     let port_file = data_dir.join("desktop.port");
-    let profile_dir = root_dir.join("browser-profile");
     let _ = std::fs::create_dir_all(&logs_dir);
 
-    // 1. 单实例检测：已运行则直接唤起独立应用窗口
+    // 1. 单实例检测：已运行则通过系统默认浏览器直接打开控制台（带 3 秒防抖，绝不连开标签）
     if let Some(existing_url) = probe_running_sync(&port_file) {
-        launch_window(&existing_url, &profile_dir);
+        launch_window(&existing_url, &data_dir);
         return;
     }
 
@@ -221,26 +220,65 @@ fn probe_running_sync(port_file: &Path) -> Option<String> {
     }
 }
 
-fn launch_window(url: &str, profile_dir: &Path) {
-    if let Some(browser) = detect_browser() {
-        let _ = std::fs::create_dir_all(profile_dir);
-        let mut cmd = Command::new(browser);
-        cmd.arg(format!("--app={url}"))
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--window-size=1320,860")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check");
-        if cmd.spawn().is_ok() {
-            return;
+fn should_open_browser_now(data_dir: &Path) -> bool {
+    let stamp_path = data_dir.join("last-open.ts");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(raw) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(prev) = raw.trim().parse::<u64>() {
+            if now.saturating_sub(prev) < 3_000 {
+                return false;
+            }
         }
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&stamp_path, now.to_string());
+    true
+}
+
+fn launch_window(url: &str, data_dir: &Path) {
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
+        return;
+    }
+    if !should_open_browser_now(data_dir) {
+        return;
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("rundll32.exe");
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.args(["url.dll,FileProtocolHandler", url]);
-        let _ = cmd.spawn();
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let to_wide = |s: &str| -> Vec<u16> {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let op = to_wide("open");
+        let target = to_wide(url);
+        const SW_SHOWNORMAL: i32 = 1;
+        unsafe {
+            let _ = ShellExecuteW(
+                core::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -249,41 +287,6 @@ fn launch_window(url: &str, profile_dir: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = Command::new("xdg-open").arg(url).spawn();
-    }
-}
-
-fn detect_browser() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        for env_key in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
-            if let Ok(base) = std::env::var(env_key) {
-                for rel in [
-                    "Microsoft\\Edge\\Application\\msedge.exe",
-                    "Google\\Chrome\\Application\\chrome.exe",
-                ] {
-                    let p = PathBuf::from(&base).join(rel);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        for p in [
-            "/usr/bin/microsoft-edge",
-            "/usr/bin/google-chrome",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-        ] {
-            let pb = PathBuf::from(p);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
-        None
     }
 }
 

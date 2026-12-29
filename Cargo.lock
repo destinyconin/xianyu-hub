@@ -3464,7 +3464,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xh-delivery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "xh-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "xh-notifier"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "xh-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3547,7 +3547,7 @@ dependencies = [
 
 [[package]]
 name = "xh-responder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "xh-session-keeper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "xh-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "sqlx",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "xh-supervisor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "xianyu-hub"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",

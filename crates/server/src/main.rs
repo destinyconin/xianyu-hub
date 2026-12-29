@@ -358,7 +358,7 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
         for _ in 0..15 {
             if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
                 if cfg.desktop.auto_open_browser {
-                    launch_desktop_window(&existing_url, &paths.browser_profile_dir);
+                    launch_desktop_window(&existing_url, &paths.data_dir);
                 }
                 return Ok(());
             }
@@ -371,7 +371,7 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
     if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
         info!(url = %existing_url, "detected existing desktop instance; opening window");
         if cfg.desktop.auto_open_browser {
-            launch_desktop_window(&existing_url, &paths.browser_profile_dir);
+            launch_desktop_window(&existing_url, &paths.data_dir);
         }
         return Ok(());
     }
@@ -455,10 +455,10 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
 
     if cfg.desktop.auto_open_browser {
         let open_url = local_url.clone();
-        let profile_dir = paths.browser_profile_dir.clone();
+        let data_dir = paths.data_dir.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            launch_desktop_window(&open_url, &profile_dir);
+            launch_desktop_window(&open_url, &data_dir);
         });
     }
 

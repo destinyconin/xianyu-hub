@@ -91,12 +91,6 @@ fn hide_console(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-#[cfg(windows)]
-fn hide_std_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(CREATE_NO_WINDOW)
-}
-
 // =========================================================================
 // 1. 动态热切换 SessionRefresher
 // =========================================================================
@@ -166,7 +160,6 @@ pub struct DesktopPaths {
     pub sidecar_venv_dir: PathBuf,
     pub playwright_browsers_dir: PathBuf,
     pub logs_dir: PathBuf,
-    pub browser_profile_dir: PathBuf,
     pub db_path: PathBuf,
     pub master_key_path: PathBuf,
     pub port_file_path: PathBuf,
@@ -192,7 +185,6 @@ impl DesktopPaths {
         let sidecar_venv_dir = root_dir.join("sidecar-venv");
         let playwright_browsers_dir = runtime_dir.join("ms-playwright");
         let logs_dir = data_dir.join("logs");
-        let browser_profile_dir = root_dir.join("browser-profile");
         let db_path = data_dir.join("xianyu-hub.db");
         let master_key_path = data_dir.join("master.key");
         let port_file_path = data_dir.join("desktop.port");
@@ -207,7 +199,6 @@ impl DesktopPaths {
             sidecar_venv_dir,
             playwright_browsers_dir,
             logs_dir,
-            browser_profile_dir,
             db_path,
             master_key_path,
             port_file_path,
@@ -827,16 +818,16 @@ impl DesktopEnvManager {
             manual_url: None,
         });
 
-        // 3. 桌面应用浏览器（Edge / Chrome）
+        // 3. 本地默认浏览器（Edge / Chrome）
         tools.push(ToolCheckItem {
             id: "browser".into(),
-            name: "桌面应用浏览器（Edge / Chrome）".into(),
+            name: "本地桌面浏览器（Edge / Chrome）".into(),
             category: "recommended".into(),
             status: if browser.is_some() { "ready".into() } else { "missing".into() },
             version: browser.as_ref().map(|(name, _)| (*name).to_owned()),
             detail: match &browser {
-                Some((name, _)) => format!("已检测到 {name}，支持以独立应用窗口模式打开控制台"),
-                None => "未检测到 Microsoft Edge 或 Google Chrome，建议一键安装以获得最佳桌面体验".into(),
+                Some((name, _)) => format!("已检测到 {name}，启动时将自动通过系统默认浏览器打开控制台"),
+                None => "未检测到 Microsoft Edge 或 Google Chrome，建议安装现代浏览器以获得最佳体验".into(),
             },
             path: browser.as_ref().map(|(_, p)| p.display().to_string()),
             can_install: browser.is_none(),
@@ -2235,22 +2226,33 @@ impl Drop for WindowsJobObject {
     }
 }
 
-/// 打开桌面应用窗口（优先 Edge/Chrome `--app=` 无地址栏独立应用窗口，回退系统默认浏览器）。
-pub fn launch_desktop_window(url: &str, profile_dir: &Path) {
+/// 防抖保护：3 秒内最多唤起一次系统默认浏览器，防止快速双击或并发拉起连开多个标签页。
+pub fn should_open_browser_now(data_dir: &Path) -> bool {
+    let stamp_path = data_dir.join("last-open.ts");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(raw) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(prev) = raw.trim().parse::<u64>() {
+            if now.saturating_sub(prev) < 3_000 {
+                return false;
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&stamp_path, now.to_string());
+    true
+}
+
+/// 通过系统默认浏览器打开本地控制台（仅打开单个标签页，不创建独立 Edge 配置目录，
+/// 彻底避免触发 Edge 首次运行「导入 Cookie / 批量弹开旧标签页」向导）。
+pub fn launch_desktop_window(url: &str, data_dir: &Path) {
     if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
         return;
     }
-    if let Some((_name, browser_path)) = detect_desktop_browser() {
-        let _ = std::fs::create_dir_all(profile_dir);
-        let mut cmd = std::process::Command::new(browser_path);
-        cmd.arg(format!("--app={url}"))
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--window-size=1320,860")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check");
-        if cmd.spawn().is_ok() {
-            return;
-        }
+    if !should_open_browser_now(data_dir) {
+        return;
     }
     let _ = open_external_url(url);
 }
@@ -2258,10 +2260,46 @@ pub fn launch_desktop_window(url: &str, profile_dir: &Path) {
 fn open_external_url(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("rundll32.exe");
-        hide_std_console(&mut cmd);
-        cmd.args(["url.dll,FileProtocolHandler", url]);
-        cmd.spawn().map(|_| ())
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let to_wide = |s: &str| -> Vec<u16> {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let op = to_wide("open");
+        let target = to_wide(url);
+        const SW_SHOWNORMAL: i32 = 1;
+        let res = unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res > 32 {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("ShellExecuteW failed with code {res}"),
+            ))
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -2340,5 +2378,12 @@ mod tests {
             c2.decrypt_string(&ct, xh_domain::crypto::aad::REMOTE_SESSION).unwrap(),
             "hello-local"
         );
+    }
+
+    #[test]
+    fn browser_launch_debounce_prevents_rapid_duplicate_tabs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(should_open_browser_now(dir.path()));
+        assert!(!should_open_browser_now(dir.path()));
     }
 }
