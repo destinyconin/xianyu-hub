@@ -818,20 +818,20 @@ impl DesktopEnvManager {
             manual_url: None,
         });
 
-        // 3. 本地默认浏览器（Edge / Chrome）
+        // 3. 桌面渲染内核（WebView2 / Edge）
         tools.push(ToolCheckItem {
             id: "browser".into(),
-            name: "本地桌面浏览器（Edge / Chrome）".into(),
+            name: "桌面应用渲染内核（WebView2 / Edge）".into(),
             category: "recommended".into(),
             status: if browser.is_some() { "ready".into() } else { "missing".into() },
             version: browser.as_ref().map(|(name, _)| (*name).to_owned()),
             detail: match &browser {
-                Some((name, _)) => format!("已检测到 {name}，启动时将自动通过系统默认浏览器打开控制台"),
-                None => "未检测到 Microsoft Edge 或 Google Chrome，建议安装现代浏览器以获得最佳体验".into(),
+                Some((name, _)) => format!("已检测到 {name}，启动时自动以原生独立桌面应用窗口运行"),
+                None => "未检测到 Microsoft Edge WebView2 运行时，建议一键安装以启用原生桌面窗口".into(),
             },
             path: browser.as_ref().map(|(_, p)| p.display().to_string()),
             can_install: browser.is_none(),
-            manual_url: Some("https://www.microsoft.com/edge".into()),
+            manual_url: Some("https://go.microsoft.com/fwlink/p/?LinkId=2124703".into()),
         });
 
         // 4. Python 3.10+ 运行环境（用于本地扫码登录）
@@ -1048,11 +1048,11 @@ impl DesktopEnvManager {
             }
             "browser" => {
                 self.install_desktop_browser(task_id).await?;
-                Ok("浏览器安装引导已执行完成".into())
+                Ok("桌面渲染内核（WebView2）安装引导已执行完成".into())
             }
             "all" => {
                 if detect_desktop_browser().is_none() {
-                    self.push_log(task_id, 10, "未检测到 Edge/Chrome，尝试引导安装浏览器...");
+                    self.push_log(task_id, 10, "未检测到 WebView2 桌面运行时，尝试引导安装...");
                     let _ = self.install_desktop_browser(task_id).await;
                 }
                 self.ensure_sidecar_deps_installed(task_id).await?;
@@ -1355,29 +1355,29 @@ impl DesktopEnvManager {
         }
         #[cfg(windows)]
         {
-            self.push_log(task_id, 30, "尝试通过 Windows winget 一键安装 Microsoft Edge...");
+            self.push_log(task_id, 30, "尝试通过 Windows winget 一键安装 Microsoft Edge WebView2 运行时...");
             let mut cmd = Command::new("winget");
             hide_console(&mut cmd);
             cmd.args([
                 "install",
                 "--id",
-                "Microsoft.Edge",
+                "Microsoft.EdgeWebView2Runtime",
                 "--silent",
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ]);
             match cmd.output().await {
                 Ok(out) if out.status.success() => {
-                    self.push_log(task_id, 90, "Microsoft Edge 安装完成");
+                    self.push_log(task_id, 90, "Microsoft Edge WebView2 运行时安装完成");
                     return Ok(());
                 }
                 _ => {
                     self.push_log(
                         task_id,
                         70,
-                        "winget 不可用，已为您打开 Microsoft Edge 官方下载页...",
+                        "winget 不可用，已为您打开微软 WebView2 运行时官方下载...",
                     );
-                    let _ = open_external_url("https://www.microsoft.com/edge");
+                    let _ = open_external_url("https://go.microsoft.com/fwlink/p/?LinkId=2124703");
                     return Ok(());
                 }
             }
@@ -1952,35 +1952,12 @@ async fn check_playwright_ready(python_exe: &Path, browsers_dir: &Path) -> bool 
         .unwrap_or(false)
 }
 
-/// 检测本机可用的现代桌面浏览器（用于以原生独立窗口 `--app=` 模式打开控制台）。
+/// 检测本机可用的桌面渲染内核（Windows 严格检测 Microsoft Edge WebView2 运行时，不误判 Chrome/Edge 浏览器）。
 pub fn detect_desktop_browser() -> Option<(&'static str, PathBuf)> {
     #[cfg(windows)]
     {
-        let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
-        for env_key in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
-            if let Ok(base) = std::env::var(env_key) {
-                candidates.push((
-                    "Microsoft Edge",
-                    PathBuf::from(&base)
-                        .join("Microsoft")
-                        .join("Edge")
-                        .join("Application")
-                        .join("msedge.exe"),
-                ));
-                candidates.push((
-                    "Google Chrome",
-                    PathBuf::from(&base)
-                        .join("Google")
-                        .join("Chrome")
-                        .join("Application")
-                        .join("chrome.exe"),
-                ));
-            }
-        }
-        for (name, path) in candidates {
-            if path.is_file() {
-                return Some((name, path));
-            }
+        if let Ok(ver) = wry::webview_version() {
+            return Some(("Microsoft Edge WebView2", PathBuf::from(format!("WebView2 {ver}"))));
         }
         None
     }
@@ -2245,15 +2222,35 @@ pub fn should_open_browser_now(data_dir: &Path) -> bool {
     true
 }
 
-/// 通过系统默认浏览器打开本地控制台（仅打开单个标签页，不创建独立 Edge 配置目录，
-/// 彻底避免触发 Edge 首次运行「导入 Cookie / 批量弹开旧标签页」向导）。
-pub fn launch_desktop_window(url: &str, data_dir: &Path) {
+/// 唤起桌面控制台界面：
+/// - Windows 上优先启动同目录原生桌面壳 `xianyu-hub-desktop.exe`（弹出/置顶独立 WebView2 桌面窗口，绝不弹浏览器标签），
+///   并透传自定义 `--data-dir` 防止误连默认数据目录；
+/// - 非 Windows 或缺失桌面壳时回退到系统默认浏览器（带 3 秒防抖）。
+pub fn launch_desktop_window(url: &str, data_dir: &Path, custom_root_dir: Option<&str>) {
     if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
         return;
     }
     if !should_open_browser_now(data_dir) {
         return;
     }
+    #[cfg(windows)]
+    {
+        if let Some(desktop_shell) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("xianyu-hub-desktop.exe")))
+            .filter(|p| p.is_file())
+        {
+            let mut cmd = std::process::Command::new(desktop_shell);
+            if let Some(dir) = custom_root_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("--data-dir").arg(dir);
+            }
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = custom_root_dir;
     let _ = open_external_url(url);
 }
 
@@ -2323,7 +2320,7 @@ fn target_display_name(target: &str) -> &'static str {
         "python" => "Python 3 运行环境",
         "sidecar_deps" => "闲鱼扫码登录组件",
         "playwright" => "Playwright Chromium 浏览器内核",
-        "browser" => "桌面应用浏览器（Edge）",
+        "browser" => "桌面应用渲染内核（WebView2）",
         "start_sidecar" => "启动本地扫码登录服务",
         _ => "运行环境组件",
     }

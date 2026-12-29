@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.1)"
+        description: "Release version (without leading v, e.g. 0.1.2)"
         required: false
-        default: "0.1.1"
+        default: "0.1.2"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           } else {
             $v = "${{ inputs.version }}"
           }
-          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.1.1" }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.1.2" }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Setup Rust toolchain
@@ -57,7 +57,26 @@ jobs:
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
           Copy-Item target\release\xianyu-hub.exe (Join-Path $distDir "xianyu-hub.exe")
           Copy-Item target\release\xianyu-hub-desktop.exe (Join-Path $distDir "xianyu-hub-desktop.exe")
-          # 真实以无黑窗启动器拉起本地服务，验证进程不会瞬间退出且 /healthz、/api/v1/auth/mode 正常响应
+          # 校验原生桌面壳为 Windows GUI 子系统（Subsystem=2）且内嵌图标资源（.rsrc）
+          $desktopBytes = [System.IO.File]::ReadAllBytes((Join-Path $distDir "xianyu-hub-desktop.exe"))
+          $peOff = [BitConverter]::ToInt32($desktopBytes, 0x3C)
+          $subsys = [BitConverter]::ToUInt16($desktopBytes, $peOff + 24 + 68)
+          if ($subsys -ne 2) {
+            throw "xianyu-hub-desktop.exe must be Windows GUI subsystem (2), got $subsys"
+          }
+          $numSec = [BitConverter]::ToUInt16($desktopBytes, $peOff + 6)
+          $optSize = [BitConverter]::ToUInt16($desktopBytes, $peOff + 20)
+          $secOff = $peOff + 24 + $optSize
+          $hasRsrc = $false
+          for ($s = 0; $s -lt $numSec; $s++) {
+            $nameBytes = $desktopBytes[($secOff + $s * 40)..($secOff + $s * 40 + 7)]
+            $secName = ([System.Text.Encoding]::ASCII.GetString($nameBytes)).Trim([char]0)
+            if ($secName -eq ".rsrc") { $hasRsrc = $true }
+          }
+          if (-not $hasRsrc) {
+            throw "xianyu-hub-desktop.exe is missing embedded .rsrc icon resource"
+          }
+          # 真实以无黑窗桌面壳拉起本地服务，验证进程不会瞬间退出且 /healthz、/api/v1/auth/mode 正常响应
           Start-Process -FilePath (Join-Path $distDir "xianyu-hub-desktop.exe") -ArgumentList "--data-dir", $smokeDir, "--port", "18085", "--no-browser"
           $ok = $false
           for ($i = 0; $i -lt 30; $i++) {

@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
-# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.1.exe）
-# 用法：
-#   docker build -f desktop/Dockerfile.windows --output type=local,dest=./dist .
+# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.2.exe）
+# 注意：v0.1.2 原生 WebView2 桌面壳官方发行包由 .github/workflows/release-windows.yml
+#       在原生 Windows MSVC 环境静态链接 WebView2LoaderStatic.lib 构建。
 # ==============================================================================
 FROM rust:1-bookworm AS win-builder
 
-ARG APP_VERSION=0.1.1
+ARG APP_VERSION=0.1.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-mingw-w64-x86-64 \
@@ -38,13 +38,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && \
     cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub.exe /out/xianyu-hub.exe && \
     cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub-desktop.exe /out/xianyu-hub-desktop.exe && \
+    WV2_DLL="$(find /app/target/x86_64-pc-windows-gnu/release/build -path '*/webview2-com-sys-*/out/x64/WebView2Loader.dll' | head -n 1)" && \
+    test -f "${WV2_DLL}" && \
+    cp "${WV2_DLL}" /out/WebView2Loader.dll && \
     makensis -V3 -INPUTCHARSET UTF8 \
         -DAPP_VERSION=${APP_VERSION} \
         -DDIST_BIN_DIR=/out \
+        -DBUNDLE_WEBVIEW2_LOADER_DLL \
         -DOUT_FILE=/out/XianyuHub-Setup-v${APP_VERSION}.exe \
         /app/desktop/installer.nsi && \
     cd /out && \
-    sha256sum XianyuHub-Setup-v${APP_VERSION}.exe xianyu-hub.exe xianyu-hub-desktop.exe > SHA256SUMS.txt
+    sha256sum XianyuHub-Setup-v${APP_VERSION}.exe xianyu-hub.exe xianyu-hub-desktop.exe WebView2Loader.dll > SHA256SUMS.txt
 
 FROM scratch AS export
 COPY --from=win-builder /out/ /

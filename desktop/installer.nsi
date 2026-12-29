@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.1"
+  !define APP_VERSION "0.1.2"
 !endif
 
 !ifndef DIST_BIN_DIR
@@ -39,7 +39,7 @@ BrandingText "${APP_NAME} yu ·v${APP_VERSION}"
 !define MUI_UNICON "app.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME} 本地版"
-!define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n- 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n- 仅注册与登录认证连接中心服务器（需管理员邀请码）；$\r$\n- 启动后将在您的默认浏览器打开本地控制台，支持缺失工具一键安装。$\r$\n$\r$\n点击「下一步」继续安装。"
+!define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n- 独立原生 Windows 桌面窗口运行，不弹出浏览器标签页；$\r$\n- 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n- 仅注册与登录认证连接中心服务器（需管理员邀请码），支持缺失工具一键安装。$\r$\n$\r$\n点击「下一步」继续安装。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${APP_NAME}"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\使用说明.txt"
@@ -71,7 +71,7 @@ Section "主程序与本地运行组件（必选）" SecCore
   Pop $1
   Sleep 500
 
-  ; 彻底清理旧版本遗留的开始菜单目录（含早期诊断快捷方式）与废弃的独立浏览器配置目录
+  ; 彻底清理旧版本遗留的开始菜单目录与废弃的独立浏览器配置目录
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"
   Delete "$DESKTOP\${APP_NAME}.lnk"
@@ -80,6 +80,9 @@ Section "主程序与本地运行组件（必选）" SecCore
   SetOutPath "$INSTDIR"
   File "${DIST_BIN_DIR}\${APP_CORE_EXE}"
   File "${DIST_BIN_DIR}\${APP_EXE}"
+  !ifdef BUNDLE_WEBVIEW2_LOADER_DLL
+    File "${DIST_BIN_DIR}\WebView2Loader.dll"
+  !endif
   File "app.ico"
   File /oname=使用说明.txt "README-Windows.txt"
 
@@ -132,6 +135,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_CORE_EXE}"
+  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\app.ico"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\Uninstall.exe"
@@ -146,6 +150,7 @@ Section "Uninstall"
     RMDir /r "$LOCALAPPDATA\XianyuHub\runtime"
     RMDir /r "$LOCALAPPDATA\XianyuHub\sidecar-venv"
     RMDir /r "$LOCALAPPDATA\XianyuHub\browser-profile"
+    RMDir /r "$LOCALAPPDATA\XianyuHub\webview2-data"
     RMDir "$LOCALAPPDATA\XianyuHub"
     RMDir "$INSTDIR"
     Goto done_cleanup

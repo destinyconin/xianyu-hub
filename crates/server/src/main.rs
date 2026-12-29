@@ -163,6 +163,7 @@ async fn main() -> Result<()> {
 
 async fn run_desktop_with_dialog(cfg: AppConfig) -> Result<()> {
     let data_dir_opt = cfg.desktop.data_dir.clone();
+    let allow_dialog = cfg.desktop.auto_open_browser;
     match serve_desktop(cfg).await {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -170,15 +171,17 @@ async fn run_desktop_with_dialog(cfg: AppConfig) -> Result<()> {
             let msg = format!("{err:#}");
             tracing::error!(error = %msg, "desktop local edition exited with error");
             #[cfg(windows)]
-            show_windows_error_dialog(
-                "Xianyu Hub 启动异常",
-                &format!(
-                    "桌面本地服务启动失败：{msg}\n\n日志文件：{}",
-                    paths.logs_dir.join("desktop-server.log").display()
-                ),
-            );
+            if allow_dialog {
+                show_windows_error_dialog(
+                    "Xianyu Hub 启动异常",
+                    &format!(
+                        "桌面本地服务启动失败：{msg}\n\n日志文件：{}",
+                        paths.logs_dir.join("desktop-server.log").display()
+                    ),
+                );
+            }
             #[cfg(not(windows))]
-            let _ = paths;
+            let _ = (paths, allow_dialog);
             Err(err)
         }
     }
@@ -349,21 +352,29 @@ async fn serve(cfg: AppConfig) -> Result<()> {
 /// - 仅邀请码注册与账号认证经 HTTPS 接入中心服务器；
 /// - 严禁监听公网地址，强制绑定 `127.0.0.1` 并自动开启单实例检测与桌面窗口拉起。
 async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
-    let paths = DesktopPaths::resolve(cfg.desktop.data_dir.as_deref());
+    let custom_data_dir = cfg.desktop.data_dir.clone();
+    let paths = DesktopPaths::resolve(custom_data_dir.as_deref());
     paths.ensure_dirs()?;
 
-    // 1. OS 级单实例独占锁：彻底消除快速双击启动多个桌面后端实例竞争同一 SQLite 的竞态
-    let Some(_instance_lock) = acquire_desktop_instance_lock(&paths)? else {
-        info!("another desktop instance holds the single-instance lock; waiting to open its window");
+    // 1. OS 级单实例独占锁：若旧实例正在优雅退出中，在 3 秒内自动重试获取锁，避免退出后秒重启失败
+    let mut instance_lock = acquire_desktop_instance_lock(&paths)?;
+    if instance_lock.is_none() {
+        info!("another desktop instance holds the single-instance lock; waiting for health or lock release");
         for _ in 0..15 {
             if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
                 if cfg.desktop.auto_open_browser {
-                    launch_desktop_window(&existing_url, &paths.data_dir);
+                    launch_desktop_window(&existing_url, &paths.data_dir, custom_data_dir.as_deref());
                 }
                 return Ok(());
             }
+            if let Some(acquired) = acquire_desktop_instance_lock(&paths)? {
+                instance_lock = Some(acquired);
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+    }
+    let Some(_instance_lock) = instance_lock else {
         return Ok(());
     };
 
@@ -371,7 +382,7 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
     if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
         info!(url = %existing_url, "detected existing desktop instance; opening window");
         if cfg.desktop.auto_open_browser {
-            launch_desktop_window(&existing_url, &paths.data_dir);
+            launch_desktop_window(&existing_url, &paths.data_dir, custom_data_dir.as_deref());
         }
         return Ok(());
     }
@@ -456,9 +467,10 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
     if cfg.desktop.auto_open_browser {
         let open_url = local_url.clone();
         let data_dir = paths.data_dir.clone();
+        let custom_dir = custom_data_dir.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            launch_desktop_window(&open_url, &data_dir);
+            launch_desktop_window(&open_url, &data_dir, custom_dir.as_deref());
         });
     }
 
@@ -474,8 +486,9 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
         .context("desktop http server exited with error")?;
 
     info!("desktop shutdown initiated; stopping local sidecar and background tasks");
-    desktop_env.stop_sidecar().await;
+    // 立即移除端口文件，避免退出后短时间内重启误判旧实例仍存活
     let _ = std::fs::remove_file(&paths.port_file_path);
+    desktop_env.stop_sidecar().await;
 
     reconciler_cancel.cancel();
     let _ = reconciler_handle.await;

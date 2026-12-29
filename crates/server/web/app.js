@@ -4340,7 +4340,7 @@
     showModal({
       title: '本地运行环境检测与一键安装',
       size: 'modal-lg',
-      bodyHtml: `<div class="loading-box">正在检测本机运行环境、浏览器、Python 与扫码组件...</div>`,
+      bodyHtml: `<div class="loading-box">正在检测本机运行环境、WebView2 桌面内核、Python 与扫码组件...</div>`,
       footerHtml: `<button class="btn btn-secondary" data-modal-close>关闭</button>`,
     });
 
@@ -4459,7 +4459,15 @@
           try {
             await api('/api/v1/desktop/shutdown', { method: 'POST' });
             toast('正在安全保存数据并退出本地服务...', 'info');
-            setTimeout(() => { try { window.close(); } catch (_) {} }, 600);
+            setTimeout(() => {
+              try {
+                if (window.ipc && typeof window.ipc.postMessage === 'function') {
+                  window.ipc.postMessage('quit_app');
+                } else {
+                  window.close();
+                }
+              } catch (_) {}
+            }, 450);
           } catch (e) { toast(`退出失败：${e.message}`, 'danger'); }
         });
       }
