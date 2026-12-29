@@ -35,6 +35,8 @@ BrandingText "${APP_NAME} yu ·v${APP_VERSION}"
 ; ----------------------------------------------------------------------------
 ; Modern UI 2 Settings
 ; ----------------------------------------------------------------------------
+!define MUI_ICON "${__FILEDIR__}/app.ico"
+!define MUI_UNICON "${__FILEDIR__}/app.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME} 本地版"
 !define MUI_WELCOMEPAGE_TEXT "本程序将把 ${APP_NAME} v${APP_VERSION} 安装到您的电脑。$\r$\n$\r$\n• 所有业务数据（账号、商品、卡密、订单）均加密保存在本机电脑；$\r$\n• 仅注册与登录认证连接中心服务器（需管理员邀请码）；$\r$\n• 支持运行环境自动检测与缺失工具一键下载安装。$\r$\n$\r$\n点击「下一步」继续安装。"
@@ -72,6 +74,7 @@ Section "主程序与本地运行组件（必选）" SecCore
   SetOutPath "$INSTDIR"
   File "${DIST_BIN_DIR}/${APP_CORE_EXE}"
   File "${DIST_BIN_DIR}/${APP_EXE}"
+  File "app.ico"
   File /oname=使用说明.txt "README-Windows.txt"
 
   SetOutPath "$INSTDIR\sidecar"
@@ -81,13 +84,13 @@ Section "主程序与本地运行组件（必选）" SecCore
   ; 重置工作目录到安装根目录，确保桌面与开始菜单快捷方式的「起始位置」正确
   SetOutPath "$INSTDIR"
 
-  ; 创建桌面快捷方式与开始菜单快捷方式
+  ; 创建桌面快捷方式与开始菜单快捷方式（使用蓝色小鱼应用图标）
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\命令行诊断模式.lnk" "$INSTDIR\${APP_CORE_EXE}" "desktop" "$INSTDIR\${APP_CORE_EXE}" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\命令行诊断模式.lnk" "$INSTDIR\${APP_CORE_EXE}" "desktop" "$INSTDIR\app.ico" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\使用说明.lnk" "$INSTDIR\使用说明.txt"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
 
   ; 生成卸载程序并写入 Windows「应用和功能」注册表
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -100,7 +103,7 @@ Section "主程序与本地运行组件（必选）" SecCore
   WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\app.ico,0"
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
@@ -123,6 +126,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_CORE_EXE}"
+  Delete "$INSTDIR\app.ico"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\sidecar"

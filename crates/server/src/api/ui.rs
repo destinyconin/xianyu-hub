@@ -12,6 +12,8 @@ use axum::response::{IntoResponse, Response};
 const RAW_INDEX_HTML: &str = include_str!("../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../web/styles.css");
 const APP_JS: &str = include_str!("../../web/app.js");
+const ICON_PNG: &[u8] = include_bytes!("../../web/icon.png");
+const FAVICON_ICO: &[u8] = include_bytes!("../../web/favicon.ico");
 
 static CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("cdn-cache-control");
 static CF_CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("cloudflare-cdn-cache-control");
@@ -31,6 +33,8 @@ fn render_versioned_index_html() -> &'static str {
         .get_or_init(|| {
             let css_ver = &fnv1a_64_hex(STYLES_CSS.as_bytes())[..12];
             let js_ver = &fnv1a_64_hex(APP_JS.as_bytes())[..12];
+            let icon_ver = &fnv1a_64_hex(ICON_PNG)[..12];
+            let fav_ver = &fnv1a_64_hex(FAVICON_ICO)[..12];
             RAW_INDEX_HTML
                 .replace(
                     "href=\"/assets/styles.css\"",
@@ -39,6 +43,18 @@ fn render_versioned_index_html() -> &'static str {
                 .replace(
                     "src=\"/assets/app.js\"",
                     &format!("src=\"/assets/app.js?v={js_ver}\""),
+                )
+                .replace(
+                    "href=\"/favicon.ico\"",
+                    &format!("href=\"/favicon.ico?v={fav_ver}\""),
+                )
+                .replace(
+                    "href=\"/assets/icon.png\"",
+                    &format!("href=\"/assets/icon.png?v={icon_ver}\""),
+                )
+                .replace(
+                    "src=\"/assets/icon.png\"",
+                    &format!("src=\"/assets/icon.png?v={icon_ver}\""),
                 )
         })
         .as_str()
@@ -59,6 +75,18 @@ fn asset_response(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
+fn binary_asset_response(content_type: &'static str, body: &'static [u8]) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, content_type),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 pub async fn index_html() -> Response {
     asset_response("text/html; charset=utf-8", render_versioned_index_html())
 }
@@ -69,4 +97,12 @@ pub async fn styles_css() -> Response {
 
 pub async fn app_js() -> Response {
     asset_response("application/javascript; charset=utf-8", APP_JS)
+}
+
+pub async fn favicon_ico() -> Response {
+    binary_asset_response("image/x-icon", FAVICON_ICO)
+}
+
+pub async fn icon_png() -> Response {
+    binary_asset_response("image/png", ICON_PNG)
 }

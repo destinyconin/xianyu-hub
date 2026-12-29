@@ -48,20 +48,68 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --bin xianyu-hub --bin xianyu-hub-desktop
 
+      - name: Smoke test Windows Desktop Launcher & Local Server
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:TEMP "xh-ci-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          $distDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          Copy-Item target\release\xianyu-hub.exe (Join-Path $distDir "xianyu-hub.exe")
+          Copy-Item target\release\xianyu-hub-desktop.exe (Join-Path $distDir "xianyu-hub-desktop.exe")
+          # 真实以无黑窗启动器拉起本地服务，验证进程不会瞬间退出且 /healthz、/api/v1/auth/mode 正常响应
+          Start-Process -FilePath (Join-Path $distDir "xianyu-hub-desktop.exe") -ArgumentList "--data-dir", $smokeDir, "--port", "18085", "--no-browser"
+          $ok = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 300
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:18085/healthz" -TimeoutSec 2
+              if ($h.status -eq "ok" -and $h.desktop_mode -eq $true) {
+                $ok = $true
+                break
+              }
+            } catch {}
+          }
+          if (-not $ok) {
+            $logPath = Join-Path $smokeDir "data\logs\desktop-server.log"
+            if (Test-Path $logPath) { Get-Content $logPath }
+            throw "Desktop smoke test failed: server did not stay alive on 127.0.0.1:18085"
+          }
+          # 等待 2 秒再次确认进程没有自动优雅退出（专门回归拦截 ctrl_c 无控制台闪退）
+          Start-Sleep -Seconds 2
+          $m = Invoke-RestMethod -Uri "http://127.0.0.1:18085/api/v1/auth/mode" -TimeoutSec 2
+          if (-not $m.desktop_mode -or $m.default_auth_tab -ne "register") {
+            throw "Unexpected /api/v1/auth/mode payload: $($m | ConvertTo-Json -Compress)"
+          }
+          Write-Host "Windows Desktop live smoke test PASSED: $($m | ConvertTo-Json -Compress)"
+          Get-Process -Name "xianyu-hub" -ErrorAction SilentlyContinue | Stop-Process -Force
+
       - name: Package NSIS Installer
         shell: pwsh
         run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis -and (Test-Path "C:\Program Files\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           $distDir = Join-Path $PWD "dist"
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
           Copy-Item target\release\xianyu-hub.exe (Join-Path $distDir "xianyu-hub.exe")
           Copy-Item target\release\xianyu-hub-desktop.exe (Join-Path $distDir "xianyu-hub-desktop.exe")
           $ver = "${{ steps.ver.outputs.version }}"
           $outExe = Join-Path $distDir "XianyuHub-Setup-v$ver.exe"
-          makensis /V3 `
+          & $makensis /V3 `
             "/DAPP_VERSION=$ver" `
             "/DDIST_BIN_DIR=$distDir" `
             "/DOUT_FILE=$outExe" `
             desktop\installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
           Get-FileHash `
             $outExe, `
             (Join-Path $distDir "xianyu-hub.exe"), `

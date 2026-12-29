@@ -74,16 +74,61 @@ fn main() {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if let Err(err) = cmd.spawn() {
-        show_error_dialog(
-            "Xianyu Hub 启动失败",
-            &format!(
-                "无法启动主程序（{}）：{}\n\n请检查杀毒软件是否误拦截，或重新运行安装包修复。",
-                core_exe.display(),
-                err
-            ),
-        );
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            show_error_dialog(
+                "Xianyu Hub 启动失败",
+                &format!(
+                    "无法启动主程序（{}）：{}\n\n请检查杀毒软件是否误拦截，或重新运行安装包修复。",
+                    core_exe.display(),
+                    err
+                ),
+            );
+            return;
+        }
+    };
+
+    // 启动看护：等待最多 10 秒确认主服务真正就绪并稳定运行；若意外提前退出则弹出可读错误详情
+    for _ in 0..65 {
+        if let Ok(Some(status)) = child.try_wait() {
+            if probe_running_sync(&port_file).is_some() {
+                return;
+            }
+            let log_tail = read_log_tail(&log_path, 12);
+            show_error_dialog(
+                "Xianyu Hub 启动异常",
+                &format!(
+                    "本地后台服务启动后提前退出（退出码：{:?}）。\n\n日志摘要：\n{}\n\n完整日志：{}",
+                    status.code(),
+                    if log_tail.is_empty() {
+                        "（无日志输出，请检查是否被杀毒软件拦截）"
+                    } else {
+                        &log_tail
+                    },
+                    log_path.display()
+                ),
+            );
+            return;
+        }
+        if probe_running_sync(&port_file).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 fn extract_data_dir_arg(args: &[String]) -> Option<String> {
@@ -180,11 +225,6 @@ fn launch_window(url: &str, profile_dir: &Path) {
     if let Some(browser) = detect_browser() {
         let _ = std::fs::create_dir_all(profile_dir);
         let mut cmd = Command::new(browser);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
         cmd.arg(format!("--app={url}"))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--window-size=1320,860")

@@ -154,10 +154,65 @@ async fn main() -> Result<()> {
             pool.close().await;
             Ok(())
         }
-        Command::Serve if cfg.desktop.enabled => serve_desktop(cfg).await,
+        Command::Serve if cfg.desktop.enabled => run_desktop_with_dialog(cfg).await,
         Command::Serve => serve(cfg).await,
-        Command::Desktop { .. } => serve_desktop(cfg).await,
+        Command::Desktop { .. } => run_desktop_with_dialog(cfg).await,
         Command::GenerateKey => unreachable!(),
+    }
+}
+
+async fn run_desktop_with_dialog(cfg: AppConfig) -> Result<()> {
+    let data_dir_opt = cfg.desktop.data_dir.clone();
+    match serve_desktop(cfg).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let paths = DesktopPaths::resolve(data_dir_opt.as_deref());
+            let msg = format!("{err:#}");
+            tracing::error!(error = %msg, "desktop local edition exited with error");
+            #[cfg(windows)]
+            show_windows_error_dialog(
+                "Xianyu Hub 启动异常",
+                &format!(
+                    "桌面本地服务启动失败：{msg}\n\n日志文件：{}",
+                    paths.logs_dir.join("desktop-server.log").display()
+                ),
+            );
+            #[cfg(not(windows))]
+            let _ = paths;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_windows_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let w_text = to_wide(message);
+    let w_title = to_wide(title);
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    unsafe {
+        MessageBoxW(
+            core::ptr::null_mut(),
+            w_text.as_ptr(),
+            w_title.as_ptr(),
+            MB_ICONERROR,
+        );
     }
 }
 
@@ -552,7 +607,16 @@ async fn build_core_services(
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        // 关键修复：Windows 下由无黑窗启动器（CREATE_NO_WINDOW / windows_subsystem="windows"）
+        // 拉起的进程没有 Win32 控制台，`tokio::signal::ctrl_c()` 会立刻返回 Err。
+        // 绝不可吞掉 Err 误判为收到 Ctrl+C，否则 axum 会在启动瞬间立即退出。
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::debug!(
+                error = %err,
+                "ctrl_c signal handler unavailable in windowless process; waiting for explicit shutdown"
+            );
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]

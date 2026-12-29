@@ -97,11 +97,6 @@ fn hide_std_console(cmd: &mut std::process::Command) -> &mut std::process::Comma
     cmd.creation_flags(CREATE_NO_WINDOW)
 }
 
-#[cfg(not(windows))]
-fn hide_std_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    cmd
-}
-
 // =========================================================================
 // 1. 动态热切换 SessionRefresher
 // =========================================================================
@@ -2065,7 +2060,10 @@ pub fn acquire_desktop_instance_lock(paths: &DesktopPaths) -> Result<Option<Desk
             .open(&paths.lock_file_path)
         {
             Ok(file) => Ok(Some(DesktopInstanceLock { _file: file })),
-            Err(_) => Ok(None),
+            Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) => Ok(None),
+            Err(e) => Err(e).with_context(|| {
+                format!("failed acquiring desktop lockfile: {}", paths.lock_file_path.display())
+            }),
         }
     }
     #[cfg(not(windows))]
@@ -2245,7 +2243,6 @@ pub fn launch_desktop_window(url: &str, profile_dir: &Path) {
     if let Some((_name, browser_path)) = detect_desktop_browser() {
         let _ = std::fs::create_dir_all(profile_dir);
         let mut cmd = std::process::Command::new(browser_path);
-        hide_std_console(&mut cmd);
         cmd.arg(format!("--app={url}"))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--window-size=1320,860")

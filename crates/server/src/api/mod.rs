@@ -219,6 +219,8 @@ pub fn build_router(state: AppState, server_cfg: &ServerConfig) -> Router {
         router = router
             .route("/", get(ui::index_html))
             .route("/index.html", get(ui::index_html))
+            .route("/favicon.ico", get(ui::favicon_ico))
+            .route("/assets/icon.png", get(ui::icon_png))
             .route("/assets/styles.css", get(ui::styles_css))
             .route("/assets/app.js", get(ui::app_js));
     }
