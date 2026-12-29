@@ -5,7 +5,7 @@
 //! - PostgreSQL 使用 `ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE [SKIP LOCKED]` 行级锁；
 //! - 结合 `delivery_records.order_id` 唯一索引、`version` 乐观锁 CAS、以及领域状态机守卫形成多层防线。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::Row;
 use xh_domain::card::{normalize_secret, CardKeyEvent, CardKeyStatus};
@@ -59,7 +59,8 @@ const DELIVERY_RECORD_COLS: &str = "id, account_id, order_id, item_id, sku_name,
     (delivered_content_enc IS NOT NULL) AS has_content_snapshot, \
     retry_count, max_retries, next_retry_at, last_error, \
     confirmation_requested_at, keys_allocated_at, message_sent_at, \
-    shipment_confirmed_at, completed_at, lock_owner, lock_expires_at, \
+    shipment_confirmed_at, completed_at, buyer_rated_at, seller_rated_at, red_flower_sent_at, \
+    lock_owner, lock_expires_at, \
     version, created_at, updated_at";
 
 const BINDING_COLS: &str = "id, account_id, item_id, sku_key, source_type, card_group_id, \
@@ -102,6 +103,9 @@ macro_rules! decode_delivery_record {
             message_sent_at: r.try_get("message_sent_at")?,
             shipment_confirmed_at: r.try_get("shipment_confirmed_at")?,
             completed_at: r.try_get("completed_at")?,
+            buyer_rated_at: r.try_get("buyer_rated_at")?,
+            seller_rated_at: r.try_get("seller_rated_at")?,
+            red_flower_sent_at: r.try_get("red_flower_sent_at")?,
             lock_owner: r.try_get("lock_owner")?,
             lock_expires_at: r.try_get("lock_expires_at")?,
             version: r.try_get("version")?,
@@ -194,14 +198,27 @@ impl DeliveryRepo {
         low_stock_threshold: i64,
         now: TimestampMs,
     ) -> Result<CardGroup, DeliveryError> {
+        self.create_card_group_with_owner(None, name, description, low_stock_threshold, now)
+            .await
+    }
+
+    pub async fn create_card_group_with_owner(
+        &self,
+        owner_user_id: Option<i64>,
+        name: &str,
+        description: Option<&str>,
+        low_stock_threshold: i64,
+        now: TimestampMs,
+    ) -> Result<CardGroup, DeliveryError> {
         let threshold = low_stock_threshold.max(0);
         match &self.pool {
             DbPool::Sqlite(p) => {
                 let sql = format!(
-                    "INSERT INTO card_groups (name, description, low_stock_threshold, created_at, updated_at) \
-                     VALUES (?, ?, ?, ?, ?) RETURNING {CARD_GROUP_COLS}"
+                    "INSERT INTO card_groups (owner_user_id, name, description, low_stock_threshold, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING {CARD_GROUP_COLS}"
                 );
                 let row = sqlx::query(&sql)
+                    .bind(owner_user_id)
                     .bind(name)
                     .bind(description)
                     .bind(threshold)
@@ -213,10 +230,11 @@ impl DeliveryRepo {
             }
             DbPool::Postgres(p) => {
                 let sql = format!(
-                    "INSERT INTO card_groups (name, description, low_stock_threshold, created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5) RETURNING {CARD_GROUP_COLS}"
+                    "INSERT INTO card_groups (owner_user_id, name, description, low_stock_threshold, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6) RETURNING {CARD_GROUP_COLS}"
                 );
                 let row = sqlx::query(&sql)
+                    .bind(owner_user_id)
                     .bind(name)
                     .bind(description)
                     .bind(threshold)
@@ -244,7 +262,72 @@ impl DeliveryRepo {
         }
     }
 
-    /// 批量导入卡密：自动规范化去空、AES-256-GCM 静态加密、HMAC 盲索引去重（批内 + 库内）。
+    pub async fn update_card_group(
+        &self,
+        group_id: i64,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        low_stock_threshold: Option<i64>,
+        now: TimestampMs,
+    ) -> Result<Option<CardGroup>, DeliveryError> {
+        let Some(existing) = self.get_card_group(group_id).await? else {
+            return Ok(None);
+        };
+        let next_name = match name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(DeliveryError::InvalidConfig(
+                        "card_group name must not be empty".into(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => existing.name,
+        };
+        let next_desc: Option<String> = match description {
+            Some(d) => d.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            None => existing.description,
+        };
+        let next_threshold = low_stock_threshold
+            .map(|t| t.max(0))
+            .unwrap_or(existing.low_stock_threshold);
+
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let sql = format!(
+                    "UPDATE card_groups SET name = ?, description = ?, low_stock_threshold = ?, updated_at = ? \
+                     WHERE id = ? RETURNING {CARD_GROUP_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(&next_name)
+                    .bind(next_desc.as_deref())
+                    .bind(next_threshold)
+                    .bind(now)
+                    .bind(group_id)
+                    .fetch_optional(p)
+                    .await?;
+                row.map(|r| decode_card_group!(r)).transpose()
+            }
+            DbPool::Postgres(p) => {
+                let sql = format!(
+                    "UPDATE card_groups SET name = $1, description = $2, low_stock_threshold = $3, updated_at = $4 \
+                     WHERE id = $5 RETURNING {CARD_GROUP_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(&next_name)
+                    .bind(next_desc.as_deref())
+                    .bind(next_threshold)
+                    .bind(now)
+                    .bind(group_id)
+                    .fetch_optional(p)
+                    .await?;
+                row.map(|r| decode_card_group!(r)).transpose()
+            }
+        }
+    }
+
+    /// 批量导入卡密（默认自动去重；开启 `allow_duplicate` 时支持按 `repeat_count` 批量重复导入相同卡密）。
     pub async fn import_cards(
         &self,
         group_id: i64,
@@ -252,87 +335,283 @@ impl DeliveryRepo {
         import_batch: Option<&str>,
         now: TimestampMs,
     ) -> Result<ImportSummary, DeliveryError> {
+        self.import_cards_with_options(group_id, raw_lines, import_batch, false, 1, now)
+            .await
+    }
+
+    pub async fn import_cards_with_options(
+        &self,
+        group_id: i64,
+        raw_lines: &[String],
+        import_batch: Option<&str>,
+        allow_duplicate: bool,
+        repeat_count: usize,
+        now: TimestampMs,
+    ) -> Result<ImportSummary, DeliveryError> {
+        const MAX_IMPORT_ROWS: usize = 10_000;
+
+        let effective_repeat = if allow_duplicate {
+            if repeat_count == 0 || repeat_count > MAX_IMPORT_ROWS {
+                return Err(DeliveryError::InvalidConfig(format!(
+                    "重复导入次数必须在 1~{MAX_IMPORT_ROWS} 之间"
+                )));
+            }
+            repeat_count
+        } else {
+            1
+        };
+
         let mut summary = ImportSummary {
             total_lines: raw_lines.len(),
             ..Default::default()
         };
 
-        let mut seen = HashSet::with_capacity(raw_lines.len());
-        let mut prepared: Vec<(Vec<u8>, String)> = Vec::with_capacity(raw_lines.len());
+        let mut prepared: Vec<(Vec<u8>, String)> = Vec::new();
 
-        for line in raw_lines {
-            let Some(secret) = normalize_secret(line) else {
-                summary.empty_skipped += 1;
-                continue;
-            };
-            let hash = self
-                .crypto
-                .blind_index(blind_domain::CARD_SECRET, secret.as_bytes());
-            if !seen.insert(hash.clone()) {
-                summary.duplicates += 1;
-                continue;
+        if allow_duplicate {
+            let mut non_empty: Vec<String> = Vec::with_capacity(raw_lines.len());
+            for line in raw_lines {
+                match normalize_secret(line) {
+                    Some(secret) => non_empty.push(secret),
+                    None => summary.empty_skipped += 1,
+                }
             }
-            let enc = self.crypto.encrypt_str(&secret, aad::CARD_SECRET)?;
-            prepared.push((enc, hash));
+            let total_expanded = non_empty.len().saturating_mul(effective_repeat);
+            if total_expanded > MAX_IMPORT_ROWS {
+                return Err(DeliveryError::InvalidConfig(format!(
+                    "单次最多导入 {MAX_IMPORT_ROWS} 条卡密（当前展开 {total_expanded} 条），请调小重复次数或分批导入"
+                )));
+            }
+            summary.total_lines = total_expanded;
+            prepared.reserve(total_expanded);
+            for secret in &non_empty {
+                let hash = self
+                    .crypto
+                    .blind_index(blind_domain::CARD_SECRET, secret.as_bytes());
+                for _ in 0..effective_repeat {
+                    // 每条记录使用独立随机 Nonce 静态加密
+                    let enc = self.crypto.encrypt_str(secret, aad::CARD_SECRET)?;
+                    prepared.push((enc, hash.clone()));
+                }
+            }
+        } else {
+            let mut seen = HashSet::with_capacity(raw_lines.len().min(MAX_IMPORT_ROWS));
+            let mut non_empty_count = 0usize;
+            for line in raw_lines {
+                let Some(secret) = normalize_secret(line) else {
+                    summary.empty_skipped += 1;
+                    continue;
+                };
+                non_empty_count += 1;
+                if non_empty_count > MAX_IMPORT_ROWS {
+                    return Err(DeliveryError::InvalidConfig(format!(
+                        "单次最多导入 {MAX_IMPORT_ROWS} 条非空卡密，请分批导入"
+                    )));
+                }
+                let hash = self
+                    .crypto
+                    .blind_index(blind_domain::CARD_SECRET, secret.as_bytes());
+                if !seen.insert(hash.clone()) {
+                    summary.duplicates += 1;
+                    continue;
+                }
+                let enc = self.crypto.encrypt_str(&secret, aad::CARD_SECRET)?;
+                prepared.push((enc, hash));
+            }
         }
 
         if prepared.is_empty() {
             return Ok(summary);
         }
 
+        const CHUNK_SIZE: usize = 200;
+
         match &self.pool {
             DbPool::Sqlite(p) => {
                 let mut tx = DbPool::begin_sqlite_immediate(p).await?;
-                for (enc, hash) in &prepared {
-                    let res = sqlx::query(
-                        "INSERT OR IGNORE INTO card_keys \
-                         (group_id, secret_enc, secret_hash, status, import_batch, created_at, updated_at) \
-                         VALUES (?, ?, ?, 'available', ?, ?, ?)",
-                    )
-                    .bind(group_id)
-                    .bind(enc)
-                    .bind(hash)
-                    .bind(import_batch)
-                    .bind(now)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                    if res.rows_affected() == 1 {
-                        summary.imported += 1;
-                    } else {
-                        summary.duplicates += 1;
+                let mut to_insert: Vec<&(Vec<u8>, String)> = Vec::with_capacity(prepared.len());
+                if allow_duplicate {
+                    to_insert.extend(prepared.iter());
+                } else {
+                    let mut existing: HashSet<String> = HashSet::new();
+                    for chunk in prepared.chunks(CHUNK_SIZE) {
+                        let placeholders = vec!["?"; chunk.len()].join(",");
+                        let sql = format!(
+                            "SELECT secret_hash FROM card_keys WHERE group_id = ? AND secret_hash IN ({placeholders})"
+                        );
+                        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(group_id);
+                        for (_, h) in chunk {
+                            q = q.bind(h);
+                        }
+                        for h in q.fetch_all(&mut *tx).await? {
+                            existing.insert(h);
+                        }
                     }
+                    for item in &prepared {
+                        if existing.contains(&item.1) {
+                            summary.duplicates += 1;
+                        } else {
+                            to_insert.push(item);
+                        }
+                    }
+                }
+                for chunk in to_insert.chunks(CHUNK_SIZE) {
+                    let values_sql = vec!["(?, ?, ?, 'available', ?, ?, ?)"; chunk.len()].join(",");
+                    let sql = format!(
+                        "INSERT INTO card_keys \
+                         (group_id, secret_enc, secret_hash, status, import_batch, created_at, updated_at) \
+                         VALUES {values_sql}"
+                    );
+                    let mut q = sqlx::query(&sql);
+                    for (enc, hash) in chunk {
+                        q = q
+                            .bind(group_id)
+                            .bind(enc)
+                            .bind(hash)
+                            .bind(import_batch)
+                            .bind(now)
+                            .bind(now);
+                    }
+                    let res = q.execute(&mut *tx).await?;
+                    summary.imported += res.rows_affected() as usize;
                 }
                 tx.commit().await?;
             }
             DbPool::Postgres(p) => {
                 let mut tx = DbPool::begin_postgres(p).await?;
-                for (enc, hash) in &prepared {
-                    let res = sqlx::query(
+                let mut to_insert: Vec<&(Vec<u8>, String)> = Vec::with_capacity(prepared.len());
+                if allow_duplicate {
+                    to_insert.extend(prepared.iter());
+                } else {
+                    // 同一卡密池去重导入串行化，防止并发重复导入穿透
+                    sqlx::query("SELECT id FROM card_groups WHERE id = $1 FOR UPDATE")
+                        .bind(group_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    let mut existing: HashSet<String> = HashSet::new();
+                    for chunk in prepared.chunks(CHUNK_SIZE) {
+                        let hashes: Vec<&str> = chunk.iter().map(|(_, h)| h.as_str()).collect();
+                        let found: Vec<String> = sqlx::query_scalar(
+                            "SELECT secret_hash FROM card_keys WHERE group_id = $1 AND secret_hash = ANY($2)",
+                        )
+                        .bind(group_id)
+                        .bind(&hashes)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        existing.extend(found);
+                    }
+                    for item in &prepared {
+                        if existing.contains(&item.1) {
+                            summary.duplicates += 1;
+                        } else {
+                            to_insert.push(item);
+                        }
+                    }
+                }
+                for chunk in to_insert.chunks(CHUNK_SIZE) {
+                    let mut values_parts = Vec::with_capacity(chunk.len());
+                    for i in 0..chunk.len() {
+                        let base = i * 6;
+                        values_parts.push(format!(
+                            "(${}, ${}, ${}, 'available', ${}, ${}, ${})",
+                            base + 1,
+                            base + 2,
+                            base + 3,
+                            base + 4,
+                            base + 5,
+                            base + 6
+                        ));
+                    }
+                    let sql = format!(
                         "INSERT INTO card_keys \
                          (group_id, secret_enc, secret_hash, status, import_batch, created_at, updated_at) \
-                         VALUES ($1, $2, $3, 'available', $4, $5, $6) \
-                         ON CONFLICT (group_id, secret_hash) DO NOTHING",
-                    )
-                    .bind(group_id)
-                    .bind(enc)
-                    .bind(hash)
-                    .bind(import_batch)
-                    .bind(now)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                    if res.rows_affected() == 1 {
-                        summary.imported += 1;
-                    } else {
-                        summary.duplicates += 1;
+                         VALUES {}",
+                        values_parts.join(",")
+                    );
+                    let mut q = sqlx::query(&sql);
+                    for (enc, hash) in chunk {
+                        q = q
+                            .bind(group_id)
+                            .bind(enc)
+                            .bind(hash)
+                            .bind(import_batch)
+                            .bind(now)
+                            .bind(now);
                     }
+                    let res = q.execute(&mut *tx).await?;
+                    summary.imported += res.rows_affected() as usize;
                 }
                 tx.commit().await?;
             }
         }
 
         Ok(summary)
+    }
+
+    /// 批量聚合指定分组的库存统计（仅扫描目标 `group_id` + 覆盖索引 `ix_card_keys_group_status`，消除 N+1 与跨租户全表扫描）。
+    pub async fn stock_summaries_batch(
+        &self,
+        groups: &[(i64, i64)],
+    ) -> Result<Vec<StockSummary>, DeliveryError> {
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_group: HashMap<i64, StockSummary> = HashMap::with_capacity(groups.len());
+        let mut group_ids: Vec<i64> = Vec::with_capacity(groups.len());
+        for &(gid, threshold) in groups {
+            group_ids.push(gid);
+            by_group.insert(
+                gid,
+                StockSummary {
+                    group_id: gid,
+                    low_stock_threshold: threshold,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut rows: Vec<(i64, String, i64)> = Vec::new();
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                for chunk in group_ids.chunks(200) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT group_id, status, COUNT(*) FROM card_keys \
+                         WHERE group_id IN ({placeholders}) GROUP BY group_id, status"
+                    );
+                    let mut q = sqlx::query_as::<_, (i64, String, i64)>(&sql);
+                    for &gid in chunk {
+                        q = q.bind(gid);
+                    }
+                    rows.extend(q.fetch_all(p).await?);
+                }
+            }
+            DbPool::Postgres(p) => {
+                rows = sqlx::query_as(
+                    "SELECT group_id, status, COUNT(*) FROM card_keys \
+                     WHERE group_id = ANY($1) GROUP BY group_id, status",
+                )
+                .bind(&group_ids)
+                .fetch_all(p)
+                .await?;
+            }
+        }
+
+        for (gid, status, count) in rows {
+            if let Some(entry) = by_group.get_mut(&gid) {
+                match status.parse::<CardKeyStatus>()? {
+                    CardKeyStatus::Available => entry.available = count,
+                    CardKeyStatus::Allocated => entry.allocated = count,
+                    CardKeyStatus::Delivered => entry.delivered = count,
+                    CardKeyStatus::Voided => entry.voided = count,
+                }
+            }
+        }
+
+        Ok(groups
+            .iter()
+            .filter_map(|(gid, _)| by_group.remove(gid))
+            .collect())
     }
 
     pub async fn stock_summary(&self, group_id: i64) -> Result<StockSummary, DeliveryError> {
@@ -377,24 +656,43 @@ impl DeliveryRepo {
         Ok(out)
     }
 
-    /// 手动作废单张卡密（仅 `Available` / `Allocated` 允许作废，`Delivered` 拒绝）。
+    /// 手动作废单张卡密（仅 `Available` 或未关联在途订单的 `Allocated` 允许手动作废，`Delivered` 及在途锁卡拒绝）。
     pub async fn void_card_key(
         &self,
         card_key_id: i64,
         now: TimestampMs,
     ) -> Result<(), DeliveryError> {
+        let check_voidable = |status_str: &str, rec_status: Option<&str>| -> Result<CardKeyStatus, DeliveryError> {
+            let status = status_str.parse::<CardKeyStatus>()?;
+            if status == CardKeyStatus::Allocated {
+                let is_terminal = matches!(
+                    rec_status,
+                    None | Some("completed") | Some("refunded") | Some("cancelled")
+                );
+                if !is_terminal {
+                    return Err(DeliveryError::CardKeyInvalid(
+                        "该卡密已被在途发货订单锁定，禁止手动作废；如需取消请先处理对应订单退款".into(),
+                    ));
+                }
+            }
+            Ok(status.transition(CardKeyEvent::Void)?)
+        };
+
         match &self.pool {
             DbPool::Sqlite(p) => {
                 let mut tx = DbPool::begin_sqlite_immediate(p).await?;
-                let status_opt: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM card_keys WHERE id = ?")
-                        .bind(card_key_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                let status = status_opt
-                    .ok_or_else(|| DeliveryError::CardKeyInvalid(format!("id {card_key_id} not found")))?
-                    .parse::<CardKeyStatus>()?;
-                let next = status.transition(CardKeyEvent::Void)?;
+                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT k.status, r.status \
+                     FROM card_keys k LEFT JOIN delivery_records r ON r.id = k.delivery_record_id \
+                     WHERE k.id = ?",
+                )
+                .bind(card_key_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (status_str, rec_status) = row.ok_or_else(|| {
+                    DeliveryError::RecordNotFound(format!("卡密 #{card_key_id} 不存在"))
+                })?;
+                let next = check_voidable(&status_str, rec_status.as_deref())?;
                 sqlx::query("UPDATE card_keys SET status = ?, updated_at = ? WHERE id = ?")
                     .bind(next.as_str())
                     .bind(now)
@@ -405,15 +703,18 @@ impl DeliveryRepo {
             }
             DbPool::Postgres(p) => {
                 let mut tx = DbPool::begin_postgres(p).await?;
-                let status_opt: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM card_keys WHERE id = $1 FOR UPDATE")
-                        .bind(card_key_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                let status = status_opt
-                    .ok_or_else(|| DeliveryError::CardKeyInvalid(format!("id {card_key_id} not found")))?
-                    .parse::<CardKeyStatus>()?;
-                let next = status.transition(CardKeyEvent::Void)?;
+                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT k.status, r.status \
+                     FROM card_keys k LEFT JOIN delivery_records r ON r.id = k.delivery_record_id \
+                     WHERE k.id = $1 FOR UPDATE OF k",
+                )
+                .bind(card_key_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (status_str, rec_status) = row.ok_or_else(|| {
+                    DeliveryError::RecordNotFound(format!("卡密 #{card_key_id} 不存在"))
+                })?;
+                let next = check_voidable(&status_str, rec_status.as_deref())?;
                 sqlx::query("UPDATE card_keys SET status = $1, updated_at = $2 WHERE id = $3")
                     .bind(next.as_str())
                     .bind(now)
@@ -424,6 +725,130 @@ impl DeliveryRepo {
             }
         }
         Ok(())
+    }
+
+    /// 删除单张卡密（仅允许删除无在途订单关联的 `voided` 已作废或 `delivered` 已发出卡密）。
+    pub async fn delete_card_key(&self, card_key_id: i64) -> Result<(), DeliveryError> {
+        let validate_and_check = |status: &str, rec_status: Option<&str>| -> Result<(), DeliveryError> {
+            match status {
+                "voided" | "delivered" => {
+                    let is_terminal = matches!(
+                        rec_status,
+                        None | Some("completed") | Some("refunded") | Some("cancelled")
+                    );
+                    if !is_terminal {
+                        return Err(DeliveryError::CardKeyInvalid(
+                            "该卡密关联订单仍在发货处理中，请等待订单终态后再删除".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(DeliveryError::CardKeyInvalid(
+                    "仅允许删除已发出或已作废的卡密，可用/已锁定卡密请先作废".into(),
+                )),
+            }
+        };
+
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let mut tx = DbPool::begin_sqlite_immediate(p).await?;
+                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT k.status, r.status \
+                     FROM card_keys k LEFT JOIN delivery_records r ON r.id = k.delivery_record_id \
+                     WHERE k.id = ?",
+                )
+                .bind(card_key_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (status, rec_status) = row.ok_or_else(|| {
+                    DeliveryError::RecordNotFound(format!("卡密 #{card_key_id} 不存在"))
+                })?;
+                validate_and_check(&status, rec_status.as_deref())?;
+                sqlx::query("DELETE FROM card_keys WHERE id = ?")
+                    .bind(card_key_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+            DbPool::Postgres(p) => {
+                let mut tx = DbPool::begin_postgres(p).await?;
+                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT k.status, r.status \
+                     FROM card_keys k LEFT JOIN delivery_records r ON r.id = k.delivery_record_id \
+                     WHERE k.id = $1 FOR UPDATE OF k",
+                )
+                .bind(card_key_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (status, rec_status) = row.ok_or_else(|| {
+                    DeliveryError::RecordNotFound(format!("卡密 #{card_key_id} 不存在"))
+                })?;
+                validate_and_check(&status, rec_status.as_deref())?;
+                sqlx::query("DELETE FROM card_keys WHERE id = $1")
+                    .bind(card_key_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 批量清理分组内已作废和/或已发出（且无在途订单关联）的历史卡密。
+    pub async fn cleanup_card_keys(
+        &self,
+        group_id: i64,
+        include_delivered: bool,
+        include_voided: bool,
+    ) -> Result<u64, DeliveryError> {
+        if !include_delivered && !include_voided {
+            return Ok(0);
+        }
+        let deleted = match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(
+                    "DELETE FROM card_keys \
+                     WHERE group_id = ? \
+                       AND ((? AND status = 'voided') OR (? AND status = 'delivered')) \
+                       AND ( \
+                         delivery_record_id IS NULL \
+                         OR EXISTS ( \
+                           SELECT 1 FROM delivery_records r \
+                           WHERE r.id = card_keys.delivery_record_id \
+                             AND r.status IN ('completed', 'refunded', 'cancelled') \
+                         ) \
+                       )",
+                )
+                .bind(group_id)
+                .bind(include_voided)
+                .bind(include_delivered)
+                .execute(p)
+                .await?
+                .rows_affected()
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(
+                    "DELETE FROM card_keys \
+                     WHERE group_id = $1 \
+                       AND (($2 AND status = 'voided') OR ($3 AND status = 'delivered')) \
+                       AND ( \
+                         delivery_record_id IS NULL \
+                         OR EXISTS ( \
+                           SELECT 1 FROM delivery_records r \
+                           WHERE r.id = card_keys.delivery_record_id \
+                             AND r.status IN ('completed', 'refunded', 'cancelled') \
+                         ) \
+                       )",
+                )
+                .bind(group_id)
+                .bind(include_voided)
+                .bind(include_delivered)
+                .execute(p)
+                .await?
+                .rows_affected()
+            }
+        };
+        Ok(deleted)
     }
 
     pub async fn mark_low_stock_alerted(
@@ -543,10 +968,10 @@ impl DeliveryRepo {
                       source_type = excluded.source_type, \
                       card_group_id = excluded.card_group_id, \
                       keys_per_unit = excluded.keys_per_unit, \
-                      fixed_content_enc = excluded.fixed_content_enc, \
+                      fixed_content_enc = COALESCE(excluded.fixed_content_enc, delivery_bindings.fixed_content_enc), \
                       fixed_image_url = excluded.fixed_image_url, \
                       external_api_url = excluded.external_api_url, \
-                      external_api_secret_enc = excluded.external_api_secret_enc, \
+                      external_api_secret_enc = COALESCE(excluded.external_api_secret_enc, delivery_bindings.external_api_secret_enc), \
                       external_timeout_ms = excluded.external_timeout_ms, \
                       message_template = excluded.message_template, \
                       enabled = excluded.enabled, \
@@ -584,10 +1009,10 @@ impl DeliveryRepo {
                       source_type = EXCLUDED.source_type, \
                       card_group_id = EXCLUDED.card_group_id, \
                       keys_per_unit = EXCLUDED.keys_per_unit, \
-                      fixed_content_enc = EXCLUDED.fixed_content_enc, \
+                      fixed_content_enc = COALESCE(EXCLUDED.fixed_content_enc, delivery_bindings.fixed_content_enc), \
                       fixed_image_url = EXCLUDED.fixed_image_url, \
                       external_api_url = EXCLUDED.external_api_url, \
-                      external_api_secret_enc = EXCLUDED.external_api_secret_enc, \
+                      external_api_secret_enc = COALESCE(EXCLUDED.external_api_secret_enc, delivery_bindings.external_api_secret_enc), \
                       external_timeout_ms = EXCLUDED.external_timeout_ms, \
                       message_template = EXCLUDED.message_template, \
                       enabled = EXCLUDED.enabled, \
@@ -617,25 +1042,36 @@ impl DeliveryRepo {
         }
     }
 
-    /// 按「精确 SKU -> 空 SKU 兜底」顺序解析商品发货绑定。
+    /// 按「精确 SKU 名称 -> 空 SKU 兜底」顺序解析商品发货绑定。
     pub async fn resolve_binding(
         &self,
         account_id: i64,
         item_id: &str,
         sku_name: Option<&str>,
     ) -> Result<Option<DeliveryBinding>, DeliveryError> {
-        let sku = sku_name.unwrap_or("").trim();
+        self.resolve_binding_for_order(account_id, item_id, None, sku_name)
+            .await
+    }
+
+    /// 按「精确 SKU ID -> 精确 SKU 名称 -> 规格值匹配 -> 空 SKU 兜底」顺序解析商品发货绑定。
+    pub async fn resolve_binding_for_order(
+        &self,
+        account_id: i64,
+        item_id: &str,
+        sku_id: Option<&str>,
+        sku_name: Option<&str>,
+    ) -> Result<Option<DeliveryBinding>, DeliveryError> {
+        let sid = sku_id.unwrap_or("").trim();
+        let sname = sku_name.unwrap_or("").trim();
         let rows: Vec<DeliveryBinding> = match &self.pool {
             DbPool::Sqlite(p) => {
                 let sql = format!(
                     "SELECT {BINDING_COLS} FROM delivery_bindings \
-                     WHERE account_id = ? AND item_id = ? AND enabled = TRUE \
-                       AND (sku_key = ? OR sku_key = '')"
+                     WHERE account_id = ? AND item_id = ? AND enabled = TRUE"
                 );
                 let raw = sqlx::query(&sql)
                     .bind(account_id)
                     .bind(item_id)
-                    .bind(sku)
                     .fetch_all(p)
                     .await?;
                 raw.into_iter()
@@ -645,13 +1081,11 @@ impl DeliveryRepo {
             DbPool::Postgres(p) => {
                 let sql = format!(
                     "SELECT {BINDING_COLS} FROM delivery_bindings \
-                     WHERE account_id = $1 AND item_id = $2 AND enabled = TRUE \
-                       AND (sku_key = $3 OR sku_key = '')"
+                     WHERE account_id = $1 AND item_id = $2 AND enabled = TRUE"
                 );
                 let raw = sqlx::query(&sql)
                     .bind(account_id)
                     .bind(item_id)
-                    .bind(sku)
                     .fetch_all(p)
                     .await?;
                 raw.into_iter()
@@ -660,13 +1094,118 @@ impl DeliveryRepo {
             }
         };
 
-        // 优先精确匹配非空 sku_key，其次兜底 sku_key == ""
-        if !sku.is_empty() {
-            if let Some(exact) = rows.iter().find(|b| b.sku_key == sku) {
+        let mut effective_sid = sid.to_owned();
+        let mut effective_sname = sname.replace('：', ":");
+        if (effective_sid.is_empty() || effective_sname.is_empty()) && !rows.is_empty() {
+            if let Ok(Some(skus_raw)) = self.load_item_skus_json(account_id, item_id).await {
+                if let Ok(skus) = serde_json::from_str::<Vec<xh_protocol::ItemSkuInfo>>(&skus_raw) {
+                    if effective_sid.is_empty() && !effective_sname.is_empty() {
+                        if let Some(m) = skus
+                            .iter()
+                            .find(|s| s.spec_text.trim().replace('：', ":") == effective_sname)
+                        {
+                            effective_sid = m.sku_id.trim().to_owned();
+                        } else {
+                            let needle = effective_sname
+                                .split_once(':')
+                                .map(|(_, v)| v.trim())
+                                .unwrap_or(effective_sname.as_str());
+                            if !needle.is_empty() {
+                                let matches: Vec<&xh_protocol::ItemSkuInfo> = skus
+                                    .iter()
+                                    .filter(|s| {
+                                        let st = s.spec_text.trim().replace('：', ":");
+                                        st == needle
+                                            || st
+                                                .split_once(':')
+                                                .map(|(_, v)| v.trim() == needle)
+                                                .unwrap_or(false)
+                                            || (s.properties.len() == 1
+                                                && s.properties[0].value.trim() == needle)
+                                    })
+                                    .collect();
+                                if matches.len() == 1 {
+                                    effective_sid = matches[0].sku_id.trim().to_owned();
+                                }
+                            }
+                        }
+                    } else if effective_sname.is_empty() && !effective_sid.is_empty() {
+                        if let Some(m) = skus.iter().find(|s| s.sku_id.trim() == effective_sid) {
+                            effective_sname = m.spec_text.trim().replace('：', ":");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. 精确匹配平台 SKU ID
+        if !effective_sid.is_empty() {
+            if let Some(exact) = rows.iter().find(|b| b.sku_key == effective_sid) {
                 return Ok(Some(exact.clone()));
             }
         }
+        // 2. 精确匹配完整规格文本（如 "时长:月卡"，兼容全角冒号 "："）
+        let norm_sname = effective_sname.replace('：', ":");
+        if !norm_sname.is_empty() {
+            if let Some(exact) = rows
+                .iter()
+                .find(|b| b.sku_key.trim().replace('：', ":") == norm_sname)
+            {
+                return Ok(Some(exact.clone()));
+            }
+            // 3. 兼容仅填规格值（如订单返回 "时长:月卡"，绑定填写 "月卡"；或订单返回 "2份"，绑定填写 "份数:2份"）
+            if let Some((_, val_part)) = norm_sname.split_once(':') {
+                let val_trimmed = val_part.trim();
+                if !val_trimmed.is_empty() {
+                    if let Some(m) = rows.iter().find(|b| b.sku_key.trim() == val_trimmed) {
+                        return Ok(Some(m.clone()));
+                    }
+                }
+            } else {
+                let matches: Vec<&DeliveryBinding> = rows
+                    .iter()
+                    .filter(|b| {
+                        let bk = b.sku_key.trim().replace('：', ":");
+                        bk.split_once(':')
+                            .map(|(_, v)| v.trim() == norm_sname)
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    return Ok(Some(matches[0].clone()));
+                }
+            }
+        }
+        // 4. 兜底空 SKU 绑定
         Ok(rows.into_iter().find(|b| b.sku_key.is_empty()))
+    }
+
+    async fn load_item_skus_json(
+        &self,
+        account_id: i64,
+        item_id: &str,
+    ) -> Result<Option<String>, DeliveryError> {
+        let raw: Option<String> = match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query_scalar(
+                    "SELECT skus_json FROM items WHERE account_id = ? AND item_id = ?",
+                )
+                .bind(account_id)
+                .bind(item_id)
+                .fetch_optional(p)
+                .await?
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query_scalar(
+                    "SELECT skus_json FROM items WHERE account_id = $1 AND item_id = $2",
+                )
+                .bind(account_id)
+                .bind(item_id)
+                .fetch_optional(p)
+                .await?
+            }
+        };
+        Ok(raw.filter(|s| !s.trim().is_empty() && s.trim() != "[]"))
     }
 
     pub async fn get_binding(&self, binding_id: i64) -> Result<Option<DeliveryBinding>, DeliveryError> {
@@ -832,7 +1371,7 @@ impl DeliveryRepo {
         }
     }
 
-    /// 仅在远端确认订单仍为 `WaitingPayment` 且未绑定任何内容时删除误创建的 `Paid` 占位行。
+    /// 仅在远端确认订单仍为 `WaitingPayment` 或商品已关闭自动发货且未绑定任何内容时删除未锁卡的占位/待重试行。
     pub async fn delete_unpaid_placeholder(
         &self,
         record_id: i64,
@@ -844,7 +1383,8 @@ impl DeliveryRepo {
                 sqlx::query(
                     "DELETE FROM delivery_records \
                      WHERE id = ? AND lock_owner = ? AND version = ? \
-                       AND status = 'paid' AND key_count = 0 AND delivered_content_enc IS NULL",
+                       AND status IN ('paid', 'retry_pending', 'delivery_failed') \
+                       AND key_count = 0 AND delivered_content_enc IS NULL",
                 )
                 .bind(record_id)
                 .bind(owner)
@@ -856,7 +1396,8 @@ impl DeliveryRepo {
                 sqlx::query(
                     "DELETE FROM delivery_records \
                      WHERE id = $1 AND lock_owner = $2 AND version = $3 \
-                       AND status = 'paid' AND key_count = 0 AND delivered_content_enc IS NULL",
+                       AND status IN ('paid', 'retry_pending', 'delivery_failed') \
+                       AND key_count = 0 AND delivered_content_enc IS NULL",
                 )
                 .bind(record_id)
                 .bind(owner)
@@ -1544,6 +2085,14 @@ impl DeliveryRepo {
                     .await?
                 }
             };
+            if rows.is_empty() || (record.key_count > 0 && rows.len() as i64 != record.key_count) {
+                return Err(DeliveryError::CardKeyInvalid(format!(
+                    "订单 {} 已绑定卡密记录缺失（预期 {} 条，实际 {} 条），请人工核查",
+                    record.order_id,
+                    record.key_count,
+                    rows.len()
+                )));
+            }
             rows.iter()
                 .map(|ct| self.crypto.decrypt_string(ct, aad::CARD_SECRET).map_err(Into::into))
                 .collect()
@@ -1969,9 +2518,11 @@ impl DeliveryRepo {
         }
     }
 
-    /// 退款处理：未绑定内容转 `Cancelled`；已绑定内容转 `Refunded` 并将已分配卡密置为 `Voided`（绝不回池）。
+    /// 退款处理（严格按 `account_id + order_id` 隔离，杜绝跨账号/跨租户误作废）：
+    /// 未绑定内容转 `Cancelled`；已绑定内容转 `Refunded` 并将已分配卡密置为 `Voided`（绝不回池）。
     pub async fn mark_refunded(
         &self,
+        account_id: i64,
         order_id: &str,
         reason: Option<&str>,
         now: TimestampMs,
@@ -1980,9 +2531,11 @@ impl DeliveryRepo {
             DbPool::Sqlite(p) => {
                 let mut tx = DbPool::begin_sqlite_immediate(p).await?;
                 let sel_sql = format!(
-                    "SELECT {DELIVERY_RECORD_COLS} FROM delivery_records WHERE order_id = ?"
+                    "SELECT {DELIVERY_RECORD_COLS} FROM delivery_records \
+                     WHERE account_id = ? AND order_id = ?"
                 );
                 let Some(row) = sqlx::query(&sel_sql)
+                    .bind(account_id)
                     .bind(order_id)
                     .fetch_optional(&mut *tx)
                     .await?
@@ -2027,9 +2580,11 @@ impl DeliveryRepo {
             DbPool::Postgres(p) => {
                 let mut tx = DbPool::begin_postgres(p).await?;
                 let sel_sql = format!(
-                    "SELECT {DELIVERY_RECORD_COLS} FROM delivery_records WHERE order_id = $1 FOR UPDATE"
+                    "SELECT {DELIVERY_RECORD_COLS} FROM delivery_records \
+                     WHERE account_id = $1 AND order_id = $2 FOR UPDATE"
                 );
                 let Some(row) = sqlx::query(&sel_sql)
+                    .bind(account_id)
                     .bind(order_id)
                     .fetch_optional(&mut *tx)
                     .await?
@@ -2330,6 +2885,500 @@ impl DeliveryRepo {
         }
     }
 
+    /// 从本地 `conversations` 表按「账号 + 买家 + 商品（优先） / 最近会话（兜底）」反查聊天会话 ID。
+    /// 解决闲鱼 `order.detail` 接口不返回 `sessionId` 导致轮询拉单无法发消息的问题。
+    pub async fn find_session_id_for_buyer(
+        &self,
+        account_id: i64,
+        buyer_id: &str,
+        item_id: Option<&str>,
+    ) -> Result<Option<String>, DeliveryError> {
+        let buyer_id = buyer_id.trim();
+        if buyer_id.is_empty() || buyer_id == "unknown" {
+            return Ok(None);
+        }
+        let item_opt = item_id.map(str::trim).filter(|s| !s.is_empty());
+
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                if let Some(iid) = item_opt {
+                    let exact: Option<String> = sqlx::query_scalar(
+                        "SELECT session_id FROM conversations \
+                         WHERE account_id = ? AND buyer_id = ? AND item_id = ? \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(buyer_id)
+                    .bind(iid)
+                    .fetch_optional(p)
+                    .await?;
+                    if exact.as_deref().is_some_and(|s| !s.is_empty()) {
+                        return Ok(exact);
+                    }
+                }
+                let fallback: Option<String> = sqlx::query_scalar(
+                    "SELECT session_id FROM conversations \
+                     WHERE account_id = ? AND buyer_id = ? \
+                     ORDER BY updated_at DESC LIMIT 1",
+                )
+                .bind(account_id)
+                .bind(buyer_id)
+                .fetch_optional(p)
+                .await?;
+                Ok(fallback.filter(|s| !s.is_empty()))
+            }
+            DbPool::Postgres(p) => {
+                if let Some(iid) = item_opt {
+                    let exact: Option<String> = sqlx::query_scalar(
+                        "SELECT session_id FROM conversations \
+                         WHERE account_id = $1 AND buyer_id = $2 AND item_id = $3 \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(buyer_id)
+                    .bind(iid)
+                    .fetch_optional(p)
+                    .await?;
+                    if exact.as_deref().is_some_and(|s| !s.is_empty()) {
+                        return Ok(exact);
+                    }
+                }
+                let fallback: Option<String> = sqlx::query_scalar(
+                    "SELECT session_id FROM conversations \
+                     WHERE account_id = $1 AND buyer_id = $2 \
+                     ORDER BY updated_at DESC LIMIT 1",
+                )
+                .bind(account_id)
+                .bind(buyer_id)
+                .fetch_optional(p)
+                .await?;
+                Ok(fallback.filter(|s| !s.is_empty()))
+            }
+        }
+    }
+
+    /// 补写已解析出的 `session_id` 到发货流水行（CAS 版本推进）。
+    pub async fn update_record_session_id(
+        &self,
+        record_id: i64,
+        version: i64,
+        session_id: &str,
+        now: TimestampMs,
+    ) -> Result<DeliveryRecord, DeliveryError> {
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let sql = format!(
+                    "UPDATE delivery_records SET session_id = ?, version = version + 1, updated_at = ? \
+                     WHERE id = ? AND version = ? RETURNING {DELIVERY_RECORD_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(now)
+                    .bind(record_id)
+                    .bind(version)
+                    .fetch_optional(p)
+                    .await?
+                    .ok_or_else(|| DeliveryError::ConcurrencyConflict(record_id.to_string()))?;
+                decode_delivery_record!(row)
+            }
+            DbPool::Postgres(p) => {
+                let sql = format!(
+                    "UPDATE delivery_records SET session_id = $1, version = version + 1, updated_at = $2 \
+                     WHERE id = $3 AND version = $4 RETURNING {DELIVERY_RECORD_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(now)
+                    .bind(record_id)
+                    .bind(version)
+                    .fetch_optional(p)
+                    .await?
+                    .ok_or_else(|| DeliveryError::ConcurrencyConflict(record_id.to_string()))?;
+                decode_delivery_record!(row)
+            }
+        }
+    }
+
+    /// 按买家与可选商品反查最近一笔已完成发货的订单号（供无 orderId 的评价/收货事件关联）。
+    pub async fn find_latest_order_for_buyer(
+        &self,
+        account_id: i64,
+        buyer_id: Option<&str>,
+        session_id: Option<&str>,
+        item_id: Option<&str>,
+    ) -> Result<Option<String>, DeliveryError> {
+        let buyer = buyer_id.map(str::trim).filter(|s| !s.is_empty());
+        let sess = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let item = item_id.map(str::trim).filter(|s| !s.is_empty());
+        if buyer.is_none() && sess.is_none() {
+            return Ok(None);
+        }
+
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                if let (Some(b), Some(iid)) = (buyer, item) {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = ? AND buyer_id = ? AND item_id = ? \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(b)
+                    .bind(iid)
+                    .fetch_optional(p)
+                    .await?;
+                    if res.is_some() {
+                        return Ok(res);
+                    }
+                }
+                if let Some(b) = buyer {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = ? AND buyer_id = ? \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(b)
+                    .fetch_optional(p)
+                    .await?;
+                    if res.is_some() {
+                        return Ok(res);
+                    }
+                }
+                if let Some(s) = sess {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = ? AND session_id = ? \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(s)
+                    .fetch_optional(p)
+                    .await?;
+                    return Ok(res);
+                }
+                Ok(None)
+            }
+            DbPool::Postgres(p) => {
+                if let (Some(b), Some(iid)) = (buyer, item) {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = $1 AND buyer_id = $2 AND item_id = $3 \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(b)
+                    .bind(iid)
+                    .fetch_optional(p)
+                    .await?;
+                    if res.is_some() {
+                        return Ok(res);
+                    }
+                }
+                if let Some(b) = buyer {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = $1 AND buyer_id = $2 \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(b)
+                    .fetch_optional(p)
+                    .await?;
+                    if res.is_some() {
+                        return Ok(res);
+                    }
+                }
+                if let Some(s) = sess {
+                    let res: Option<String> = sqlx::query_scalar(
+                        "SELECT order_id FROM delivery_records \
+                         WHERE account_id = $1 AND session_id = $2 \
+                           AND status IN ('completed', 'shipment_confirmed', 'message_sent') \
+                         ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(s)
+                    .fetch_optional(p)
+                    .await?;
+                    return Ok(res);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    // =========================================================================
+    // 售后自动化动作（自动好评 / 自动求小红花）幂等账本
+    // =========================================================================
+
+    pub async fn record_buyer_rated(
+        &self,
+        order_id: &str,
+        now: TimestampMs,
+    ) -> Result<(), DeliveryError> {
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(
+                    "UPDATE delivery_records SET buyer_rated_at = COALESCE(buyer_rated_at, ?), updated_at = ? \
+                     WHERE order_id = ?",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(order_id)
+                .execute(p)
+                .await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(
+                    "UPDATE delivery_records SET buyer_rated_at = COALESCE(buyer_rated_at, $1), updated_at = $2 \
+                     WHERE order_id = $3",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(order_id)
+                .execute(p)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 原子认领订单售后动作（`action = "auto_rate" | "red_flower"`）。
+    /// - 首次认领返回 `true`；
+    /// - 已完成、正在进行中（10 分钟内）或失败超限（>=5 次）返回 `false`，保证零重复评价/刷屏。
+    pub async fn claim_post_action(
+        &self,
+        account_id: i64,
+        order_id: &str,
+        action: &str,
+        detail: Option<&str>,
+        scheduled_at: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<bool, DeliveryError> {
+        let stale_cutoff = now - 10 * 60_000;
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let mut tx = DbPool::begin_sqlite_immediate(p).await?;
+                let ins = sqlx::query(
+                    "INSERT OR IGNORE INTO order_post_actions \
+                     (account_id, order_id, action, status, detail, attempts, scheduled_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'pending', ?, 1, ?, ?, ?)",
+                )
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(detail)
+                .bind(scheduled_at)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                if ins.rows_affected() == 1 {
+                    tx.commit().await?;
+                    return Ok(true);
+                }
+                let upd = sqlx::query(
+                    "UPDATE order_post_actions \
+                     SET status = 'pending', detail = COALESCE(?, detail), attempts = attempts + 1, \
+                         scheduled_at = ?, updated_at = ? \
+                     WHERE account_id = ? AND order_id = ? AND action = ? \
+                       AND ((status = 'failed' AND attempts < 5) \
+                            OR (status = 'pending' AND COALESCE(scheduled_at, updated_at) < ?))",
+                )
+                .bind(detail)
+                .bind(scheduled_at)
+                .bind(now)
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(stale_cutoff)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(upd.rows_affected() == 1)
+            }
+            DbPool::Postgres(p) => {
+                let mut tx = DbPool::begin_postgres(p).await?;
+                let ins = sqlx::query(
+                    "INSERT INTO order_post_actions \
+                     (account_id, order_id, action, status, detail, attempts, scheduled_at, created_at, updated_at) \
+                     VALUES ($1, $2, $3, 'pending', $4, 1, $5, $6, $7) \
+                     ON CONFLICT (account_id, order_id, action) DO NOTHING",
+                )
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(detail)
+                .bind(scheduled_at)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                if ins.rows_affected() == 1 {
+                    tx.commit().await?;
+                    return Ok(true);
+                }
+                let upd = sqlx::query(
+                    "UPDATE order_post_actions \
+                     SET status = 'pending', detail = COALESCE($1, detail), attempts = attempts + 1, \
+                         scheduled_at = $2, updated_at = $3 \
+                     WHERE account_id = $4 AND order_id = $5 AND action = $6 \
+                       AND ((status = 'failed' AND attempts < 5) \
+                            OR (status = 'pending' AND COALESCE(scheduled_at, updated_at) < $7))",
+                )
+                .bind(detail)
+                .bind(scheduled_at)
+                .bind(now)
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(stale_cutoff)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(upd.rows_affected() == 1)
+            }
+        }
+    }
+
+    pub async fn complete_post_action(
+        &self,
+        account_id: i64,
+        order_id: &str,
+        action: &str,
+        detail: Option<&str>,
+        now: TimestampMs,
+    ) -> Result<(), DeliveryError> {
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let mut tx = DbPool::begin_sqlite_immediate(p).await?;
+                sqlx::query(
+                    "INSERT INTO order_post_actions \
+                     (account_id, order_id, action, status, detail, attempts, completed_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'completed', ?, 1, ?, ?, ?) \
+                     ON CONFLICT(account_id, order_id, action) DO UPDATE SET \
+                      status = 'completed', detail = COALESCE(excluded.detail, order_post_actions.detail), \
+                      last_error = NULL, completed_at = excluded.completed_at, updated_at = excluded.updated_at",
+                )
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(detail)
+                .bind(now)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                if action == "auto_rate" {
+                    sqlx::query(
+                        "UPDATE delivery_records SET seller_rated_at = ?, updated_at = ? WHERE order_id = ?",
+                    )
+                    .bind(now)
+                    .bind(now)
+                    .bind(order_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else if action == "red_flower" {
+                    sqlx::query(
+                        "UPDATE delivery_records SET red_flower_sent_at = ?, updated_at = ? WHERE order_id = ?",
+                    )
+                    .bind(now)
+                    .bind(now)
+                    .bind(order_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+            DbPool::Postgres(p) => {
+                let mut tx = DbPool::begin_postgres(p).await?;
+                sqlx::query(
+                    "INSERT INTO order_post_actions \
+                     (account_id, order_id, action, status, detail, attempts, completed_at, created_at, updated_at) \
+                     VALUES ($1, $2, $3, 'completed', $4, 1, $5, $6, $7) \
+                     ON CONFLICT(account_id, order_id, action) DO UPDATE SET \
+                      status = 'completed', detail = COALESCE(EXCLUDED.detail, order_post_actions.detail), \
+                      last_error = NULL, completed_at = EXCLUDED.completed_at, updated_at = EXCLUDED.updated_at",
+                )
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .bind(detail)
+                .bind(now)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                if action == "auto_rate" {
+                    sqlx::query(
+                        "UPDATE delivery_records SET seller_rated_at = $1, updated_at = $2 WHERE order_id = $3",
+                    )
+                    .bind(now)
+                    .bind(now)
+                    .bind(order_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else if action == "red_flower" {
+                    sqlx::query(
+                        "UPDATE delivery_records SET red_flower_sent_at = $1, updated_at = $2 WHERE order_id = $3",
+                    )
+                    .bind(now)
+                    .bind(now)
+                    .bind(order_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn fail_post_action(
+        &self,
+        account_id: i64,
+        order_id: &str,
+        action: &str,
+        error: &str,
+        now: TimestampMs,
+    ) -> Result<(), DeliveryError> {
+        let truncated: String = error.chars().take(500).collect();
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(
+                    "UPDATE order_post_actions SET status = 'failed', last_error = ?, updated_at = ? \
+                     WHERE account_id = ? AND order_id = ? AND action = ?",
+                )
+                .bind(&truncated)
+                .bind(now)
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .execute(p)
+                .await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(
+                    "UPDATE order_post_actions SET status = 'failed', last_error = $1, updated_at = $2 \
+                     WHERE account_id = $3 AND order_id = $4 AND action = $5",
+                )
+                .bind(&truncated)
+                .bind(now)
+                .bind(account_id)
+                .bind(order_id)
+                .bind(action)
+                .execute(p)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_attempts(
         &self,
         record_id: i64,
@@ -2423,6 +3472,150 @@ fn manual_retry_target(rec: &DeliveryRecord) -> Result<DeliveryStatus, DeliveryE
             .transition(DeliveryEvent::ManualRetry, rec.progress())
             .unwrap_err()
             .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xh_storage::DatabaseConfig;
+
+    #[tokio::test]
+    async fn sku_id_and_spec_text_bindings_cross_resolve_via_item_skus_json() {
+        let pool = DbPool::connect(&DatabaseConfig {
+            url: "sqlite::memory:".into(),
+            auto_migrate: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let crypto = Crypto::from_encoded_key(&Crypto::generate_master_key()).unwrap();
+        let repo = DeliveryRepo::new(pool.clone(), crypto);
+
+        let DbPool::Sqlite(ref p) = pool else {
+            panic!("expected sqlite");
+        };
+        sqlx::query(
+            "INSERT INTO accounts (id, name, protocol_kind, created_at, updated_at) \
+             VALUES (1, 'shop1', 'web', 1000, 1000)",
+        )
+        .execute(p)
+        .await
+        .unwrap();
+
+        let skus_json = serde_json::json!([
+            {
+                "sku_id": "6172085644396",
+                "spec_text": "款式:15美金",
+                "price_cents": 10800,
+                "quantity": 50,
+                "properties": [{"name": "款式", "value": "15美金"}]
+            },
+            {
+                "sku_id": "6172085644397",
+                "spec_text": "款式:25美金",
+                "price_cents": 18000,
+                "quantity": 30,
+                "properties": [{"name": "款式", "value": "25美金"}]
+            }
+        ])
+        .to_string();
+
+        sqlx::query(
+            "INSERT INTO items (account_id, item_id, title, skus_json, created_at, updated_at) \
+             VALUES (1, '998877', 'Apple Gift Card', ?, 1000, 1000)",
+        )
+        .bind(&skus_json)
+        .execute(p)
+        .await
+        .unwrap();
+
+        let g15 = repo
+            .create_card_group_with_owner(None, "15USD", Some("15 usd cards"), 5, 1000)
+            .await
+            .unwrap();
+        let g25 = repo
+            .create_card_group_with_owner(None, "25USD", None, 3, 1000)
+            .await
+            .unwrap();
+
+        // 更新卡密分组元数据校验
+        let updated_g15 = repo
+            .update_card_group(g15.id, Some("15USD-Pro"), Some(None), Some(10), 2000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_g15.name, "15USD-Pro");
+        assert_eq!(updated_g15.description, None);
+        assert_eq!(updated_g15.low_stock_threshold, 10);
+
+        // g15 按平台 SKU ID 绑定，g25 按规格文本绑定
+        let b15 = repo
+            .upsert_binding(
+                &UpsertBindingInput {
+                    account_id: 1,
+                    item_id: "998877".into(),
+                    sku_key: "6172085644396".into(),
+                    source_type: DeliverySourceType::CardPool,
+                    card_group_id: Some(g15.id),
+                    keys_per_unit: 1,
+                    fixed_content: None,
+                    fixed_image_url: None,
+                    external_api_url: None,
+                    external_api_secret: None,
+                    external_timeout_ms: None,
+                    message_template: "{card_keys}".into(),
+                    enabled: true,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        let b25 = repo
+            .upsert_binding(
+                &UpsertBindingInput {
+                    account_id: 1,
+                    item_id: "998877".into(),
+                    sku_key: "款式:25美金".into(),
+                    source_type: DeliverySourceType::CardPool,
+                    card_group_id: Some(g25.id),
+                    keys_per_unit: 1,
+                    fixed_content: None,
+                    fixed_image_url: None,
+                    external_api_url: None,
+                    external_api_secret: None,
+                    external_timeout_ms: None,
+                    message_template: "{card_keys}".into(),
+                    enabled: true,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+
+        // 场景 A：订单仅返回 sku_name="款式:15美金"（或确认后重试时 sku_id 为 None），仍可精确命中 SKU ID 绑定 b15
+        let m1 = repo
+            .resolve_binding_for_order(1, "998877", None, Some("款式:15美金"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1.id, b15.id);
+
+        // 场景 B：订单仅返回简短规格值 sku_name="15美金"，同样唯一映射命中 b15
+        let m2 = repo
+            .resolve_binding_for_order(1, "998877", None, Some("15美金"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.id, b15.id);
+
+        // 场景 C：订单仅返回 sku_id="6172085644397"，仍可反向映射命中规格绑定 b25
+        let m3 = repo
+            .resolve_binding_for_order(1, "998877", Some("6172085644397"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3.id, b25.id);
     }
 }
 

@@ -1,9 +1,13 @@
-//! 接口地址与 API 名称配置。全部可通过配置文件覆盖，**不在业务代码中硬编码**。
+//! 闲鱼（Goofish）Web 接口地址与 API 名称配置。
 //!
-//! 约定：API 名称以 `TODO` 开头表示尚未对接，调用时直接返回 `ProtocolError::NotImplemented`，
-//! 不会向平台发出任何请求（避免用错误参数触发风控）。
+//! 全部参数均可通过 `config.toml` 或 `XIANYU_PROTOCOL__ENDPOINTS__*` 环境变量覆盖。
 
 use serde::{Deserialize, Serialize};
+
+/// 默认闲鱼 Web MTOP appKey。
+pub const DEFAULT_MTOP_APP_KEY: &str = "34839810";
+/// 默认闲鱼 Web IM WebSocket app-key。
+pub const DEFAULT_WS_APP_KEY: &str = "444e9908a51d1cb236a27862abc769c9";
 
 /// 一个 mtop 风格的 HTTP API（名称 + 版本）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +17,13 @@ pub struct MtopApi {
 }
 
 impl MtopApi {
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
     pub fn todo(hint: &str) -> Self {
         Self {
             name: format!("TODO:{hint}"),
@@ -28,12 +39,14 @@ impl MtopApi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebEndpoints {
-    /// IM 长连接地址。
-    // TODO: 对接抓包/参考开源协议实现 —— 以实际抓包为准。
+    /// IM 长连接地址（Goofish / DingTalk IMPaaS）。
     pub ws_url: String,
-    /// mtop 网关前缀，最终 URL 形如 `{mtop_base}{api.name}/{api.version}/`。
-    // TODO: 对接抓包/参考开源协议实现 —— 以实际抓包为准。
+    /// mtop 网关前缀，最终 URL 形如 `{mtop_base}/{api.name}/{api.version}/`。
     pub mtop_base: String,
+    /// MTOP 签名使用的 appKey。
+    pub mtop_app_key: String,
+    /// IM WebSocket 注册与获取 token 使用的 appKey。
+    pub ws_app_key: String,
     /// 浏览器 Origin / Referer。
     pub origin: String,
     /// Cookie 作用域（写入 Cookie Jar 时使用）。
@@ -48,6 +61,20 @@ pub struct WebEndpoints {
     pub api_polish_item: MtopApi,
     /// 待发货订单列表。
     pub api_pending_orders: MtopApi,
+    /// 待评价订单列表（自动好评轮询兜底）。
+    pub api_pending_rates: MtopApi,
+    /// 卖家发表好评。
+    pub api_rate_create: MtopApi,
+    /// 向买家发送「求小红花」互动请求。
+    pub api_red_flower: MtopApi,
+    /// 个人版账号在售商品列表。
+    pub api_item_list: MtopApi,
+    /// 鱼小铺专业版在售商品列表（自带多规格 SKU 明细）。
+    pub api_seller_item_list: MtopApi,
+    /// 鱼小铺专业版商品编辑详情（卖家鉴权接口，含完整描述、图片与 SKU ID，无公开页滑块风控）。
+    pub api_seller_item_detail: MtopApi,
+    /// 单个商品公开详情（兜底，含 SKU ID、规格、价格、库存、图片、描述）。
+    pub api_item_detail: MtopApi,
     /// 图片上传地址（发送图片消息前需先上传）。
     pub image_upload_url: String,
 }
@@ -55,18 +82,27 @@ pub struct WebEndpoints {
 impl Default for WebEndpoints {
     fn default() -> Self {
         Self {
-            // TODO: 对接抓包/参考开源协议实现
             ws_url: "wss://wss-goofish.dingtalk.com/".into(),
-            // TODO: 对接抓包/参考开源协议实现
             mtop_base: "https://h5api.m.goofish.com/h5/".into(),
+            mtop_app_key: DEFAULT_MTOP_APP_KEY.into(),
+            ws_app_key: DEFAULT_WS_APP_KEY.into(),
             origin: "https://www.goofish.com".into(),
             cookie_url: "https://www.goofish.com/".into(),
-            api_ws_token: MtopApi::todo("im.login.token"),
-            api_order_detail: MtopApi::todo("order.detail"),
-            api_confirm_shipment: MtopApi::todo("order.virtual.ship"),
-            api_polish_item: MtopApi::todo("item.polish"),
-            api_pending_orders: MtopApi::todo("order.pending.list"),
-            image_upload_url: "TODO:image.upload".into(),
+            api_ws_token: MtopApi::new("mtop.taobao.idlemessage.pc.login.token", "1.0"),
+            api_order_detail: MtopApi::new("mtop.idle.web.trade.order.detail", "1.0"),
+            api_confirm_shipment: MtopApi::new("mtop.taobao.idle.logistic.consign.dummy", "1.0"),
+            api_polish_item: MtopApi::new("mtop.taobao.idle.item.polish", "1.0"),
+            api_pending_orders: MtopApi::new("mtop.taobao.idle.trade.merchant.sold.get", "1.0"),
+            api_pending_rates: MtopApi::new("mtop.taobao.idle.merchant.rate.list", "1.0"),
+            api_rate_create: MtopApi::new("mtop.taobao.idle.rate.create", "4.0"),
+            api_red_flower: MtopApi::new("mtop.taobao.idlemessage.red.flower", "1.0"),
+            api_item_list: MtopApi::new("mtop.idle.web.xyh.item.list", "1.0"),
+            api_seller_item_list: MtopApi::new("mtop.alibaba.idle.seller.pc.common.item.search", "1.0"),
+            api_seller_item_detail: MtopApi::new("mtop.idle.pc.backend.idleitem.editdetail", "1.0"),
+            api_item_detail: MtopApi::new("mtop.taobao.idle.pc.detail", "1.0"),
+            image_upload_url:
+                "https://stream-upload.goofish.com/api/upload.api?floderId=0&appkey=xy_chat&_input_charset=utf-8"
+                    .into(),
         }
     }
 }
@@ -87,14 +123,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn todo_apis_are_not_configured() {
+    fn default_goofish_endpoints_are_configured() {
         let e = WebEndpoints::default();
-        assert!(!e.api_order_detail.is_configured());
-        let api = MtopApi {
-            name: "mtop.demo.api".into(),
-            version: "2.0".into(),
-        };
-        assert!(api.is_configured());
-        assert_eq!(e.mtop_url(&api), "https://h5api.m.goofish.com/h5/mtop.demo.api/2.0/");
+        assert!(e.api_ws_token.is_configured());
+        assert!(e.api_order_detail.is_configured());
+        assert!(e.api_confirm_shipment.is_configured());
+        assert_eq!(
+            e.mtop_url(&e.api_ws_token),
+            "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/"
+        );
     }
 }

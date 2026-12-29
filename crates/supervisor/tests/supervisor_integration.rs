@@ -429,3 +429,189 @@ async fn end_to_end_delay_manual_takeover_reconciler_and_graceful_shutdown() {
             .unwrap();
     assert_eq!(db_status, "offline");
 }
+
+/// 验证本次核心修复与新增自动化：
+/// 1. order.detail 不返回 session_id 时，从 conversations 表反查 session_id 并完成发卡；
+/// 2. 缺失 session_id 且无会话记录时先进入可重试，绝不提前锁定卡密；
+/// 3. 单商品关闭 auto_delivery_enabled 后不触发自动发货；
+/// 4. 机器人发卡自回显（is_self=true）不触发人工接管冷却、不泄露明文卡密到 chat_messages；
+/// 5. 买家评价后延迟自动好评（自定义文案 + 幂等防重）；
+/// 6. 发货完成自动求小红花（幂等防重）。
+#[tokio::test]
+async fn session_fallback_item_toggle_self_echo_auto_rate_and_red_flower() {
+    let h = Harness::new(5).await;
+    let acc = h.insert_account("苹果体验店", None, (0, 0), (0, 0), 120).await;
+    let sqlite = h.pool.as_sqlite().unwrap();
+    let ts = now_ms();
+
+    // 开启自动好评（测试中设 1 秒延迟，验证确实存在延迟等待）与发货后自动求小红花
+    sqlx::query(
+        "UPDATE accounts SET \
+         auto_rate_enabled = TRUE, auto_rate_delay_secs = 1, \
+         auto_rate_content = '感谢老板支持，五星好评送上~', \
+         auto_red_flower_enabled = TRUE, auto_red_flower_delay_secs = 0, \
+         auto_red_flower_trigger = 'after_delivery' \
+         WHERE id = ?",
+    )
+    .bind(acc.0)
+    .execute(sqlite)
+    .await
+    .unwrap();
+
+    // 商品 A 开启自动发货；商品 B 关闭自动发货
+    sqlx::query(
+        "INSERT INTO items (account_id, item_id, title, auto_delivery_enabled, created_at, updated_at) \
+         VALUES (?, '1110082267102', '小红书运营教程', TRUE, ?, ?), \
+                (?, 'ITEM-OFF', '停用自动发货测试品', FALSE, ?, ?)",
+    )
+    .bind(acc.0)
+    .bind(ts)
+    .bind(ts)
+    .bind(acc.0)
+    .bind(ts)
+    .bind(ts)
+    .execute(sqlite)
+    .await
+    .unwrap();
+
+    let grp = h.delivery.create_card_group("8美金", None, 1).await.unwrap();
+    h.delivery
+        .import_cards(grp.id, &["SECRET-CARD-KEY-999".into(), "SECRET-CARD-KEY-888".into()], None)
+        .await
+        .unwrap();
+    h.delivery
+        .upsert_binding(&UpsertBindingInput {
+            account_id: acc.0,
+            item_id: "1110082267102".into(),
+            sku_key: "份数:2份".into(),
+            source_type: DeliverySourceType::CardPool,
+            card_group_id: Some(grp.id),
+            keys_per_unit: 1,
+            fixed_content: None,
+            fixed_image_url: None,
+            external_api_url: None,
+            external_api_secret: None,
+            external_timeout_ms: None,
+            message_template: "您的卡密：{card_keys}".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    // 预置 conversations 表记录（模拟此前收到过买家的系统消息，但 order.detail 不返回 session_id）
+    sqlx::query(
+        "INSERT INTO conversations (account_id, session_id, buyer_id, item_id, created_at, updated_at) \
+         VALUES (?, '71111394163', '2216893145275', '1110082267102', ?, ?)",
+    )
+    .bind(acc.0)
+    .bind(ts)
+    .bind(ts)
+    .execute(sqlite)
+    .await
+    .unwrap();
+
+    h.supervisor.load_and_start_all().await.unwrap();
+    h.wait_status(acc, AccountStatus::Online).await;
+    let mock = h.factory.existing(acc).unwrap();
+
+    // 1. 模拟真实闲鱼订单：order.detail 的 session_id = None，SKU = "份数:2份"
+    let mut ord = sample_order("3316631630233001160", "2216893145275", "1110082267102", 1);
+    ord.session_id = None;
+    ord.sku_name = Some("份数:2份".into());
+    mock.upsert_order(ord);
+
+    // 2. 同时放一笔已关闭自动发货商品的订单
+    let mut ord_off = sample_order("ORD-DISABLED-ITEM", "buyer-off", "ITEM-OFF", 1);
+    ord_off.session_id = Some(xh_domain::ids::SessionId::new("s-off"));
+    mock.upsert_order(ord_off);
+
+    // Reconciler 拉单触发
+    let reconciler = DeliveryReconciler::new(
+        h.delivery.clone(),
+        Arc::new(h.supervisor.clone()),
+        ReconcilerConfig::default(),
+    );
+    let rep = reconciler.run_once().await.unwrap();
+    assert_eq!(rep.completed, 1, "only enabled item should complete delivery");
+
+    // 验证卡密成功发往从 conversations 反查到的 session_id = 71111394163
+    assert_eq!(
+        mock.sent_texts_to("71111394163"),
+        vec!["您的卡密：SECRET-CARD-KEY-999".to_owned()]
+    );
+    assert_eq!(mock.shipments(), vec![OrderId::new("3316631630233001160")]);
+    assert!(mock.sent_texts_to("s-off").is_empty(), "disabled item must not deliver");
+
+    // 3. 验证发货完成后自动求小红花成功执行（且仅执行 1 次）
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && mock.red_flowers().is_empty() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(mock.red_flowers(), vec![OrderId::new("3316631630233001160")]);
+    // 再次收到确认收货事件也不应重复求小红花；且 after_delivery 模式下未自动发货的订单收到确认收货也不应误触求小红花
+    mock.simulate_order_completed(
+        Some(&OrderId::new("3316631630233001160")),
+        Some("2216893145275"),
+        Some("71111394163"),
+        Some("1110082267102"),
+    );
+    mock.simulate_order_completed(
+        Some(&OrderId::new("ORD-DISABLED-ITEM")),
+        Some("buyer-off"),
+        Some("s-off"),
+        Some("ITEM-OFF"),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(mock.red_flowers().len(), 1, "red flower must be idempotent and respect after_delivery trigger");
+
+    // 4. 模拟 WS 回显机器人刚发出的卡密文本（is_self=true）：不能触发人工接管冷却，也不能把明文卡密写入 chat_messages
+    mock.inject_seller_manual_reply("71111394163", "2216893145275", "您的卡密：SECRET-CARD-KEY-999");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages WHERE content LIKE '%SECRET-CARD-KEY-999%'",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0, "plaintext card key echo must never be stored in chat_messages");
+    let takeover_until: Option<i64> = sqlx::query_scalar(
+        "SELECT manual_takeover_until FROM conversations WHERE account_id = ? AND session_id = '71111394163'",
+    )
+    .bind(acc.0)
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    assert!(takeover_until.is_none(), "bot self-echo must not trigger manual takeover cooldown");
+
+    // 5. 模拟买家发表评价 -> 延迟 1 秒后自动好评，且二次推送幂等不重复
+    let t_rate = Instant::now();
+    mock.simulate_buyer_rated(
+        Some(&OrderId::new("3316631630233001160")),
+        Some("2216893145275"),
+        Some("71111394163"),
+        Some("1110082267102"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && mock.rated_orders().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(t_rate.elapsed() >= Duration::from_millis(900), "auto rate must wait configured delay");
+    assert_eq!(
+        mock.rated_orders(),
+        vec![(
+            OrderId::new("3316631630233001160"),
+            "感谢老板支持，五星好评送上~".to_owned()
+        )]
+    );
+    // 二次重复评价推送不应重复提交好评
+    mock.simulate_buyer_rated(
+        Some(&OrderId::new("3316631630233001160")),
+        Some("2216893145275"),
+        Some("71111394163"),
+        Some("1110082267102"),
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(mock.rated_orders().len(), 1, "auto rate must be strictly idempotent");
+
+    h.supervisor.shutdown_all().await;
+}

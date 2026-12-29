@@ -33,14 +33,23 @@ pub struct AppConfig {
     pub default_reply: xh_responder::DefaultReplyConfig,
     pub notifier: NotifierConfig,
     pub sidecar: SidecarConfig,
+    pub desktop: DesktopConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub bind_addr: String,
-    /// 管理后台鉴权 Token 所在的环境变量名。
+    /// 可选运维自动化鉴权 Token 所在的环境变量名（非必填，Web 控制台使用账号密码会话登录）。
     pub admin_token_env: String,
+    /// 首次启动自动创建的管理员用户名环境变量名。
+    pub admin_username_env: String,
+    /// 首次启动自动创建的管理员密码环境变量名。
+    pub admin_password_env: String,
+    /// 会话 Cookie 是否附加 Secure 属性（HTTPS 部署开启）。
+    pub cookie_secure: bool,
+    /// 会话有效期（小时），默认 168（7 天）。
+    pub session_ttl_hours: u64,
     /// 允许跨域的前端 Origin 列表，空表示同源。
     pub cors_origins: Vec<String>,
     /// 可选静态前端 SPA 目录（存在时作为根路由 fallback 托管）。
@@ -54,6 +63,10 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:8080".to_owned(),
             admin_token_env: "ADMIN_TOKEN".to_owned(),
+            admin_username_env: "ADMIN_USERNAME".to_owned(),
+            admin_password_env: "ADMIN_PASSWORD".to_owned(),
+            cookie_secure: true,
+            session_ttl_hours: 168,
             cors_origins: Vec::new(),
             static_dir: None,
             shutdown_grace_secs: 30,
@@ -232,6 +245,37 @@ impl Default for SidecarConfig {
     }
 }
 
+/// 桌面本地安装版配置（数据全存本机，仅邀请码注册与账号认证连接中心服务器）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// 是否启用桌面本地版模式。
+    pub enabled: bool,
+    /// 中心注册与认证服务器地址（生产环境强制 HTTPS，例如 `https://yubot.xxbot.org`）。
+    pub auth_server_url: String,
+    /// 仅开发/自动化集成测试允许指向 `http://127.0.0.1` 模拟中心服务器。
+    pub allow_insecure_auth_url: bool,
+    /// 本地数据与运行环境根目录（留空时 Windows 自动使用 `%LOCALAPPDATA%\XianyuHub`）。
+    pub data_dir: Option<String>,
+    /// 启动就绪后自动拉起桌面应用窗口（优先 Edge/Chrome App 模式，回退默认浏览器）。
+    pub auto_open_browser: bool,
+    /// 本地内置扫码 Sidecar 监听端口（仅绑定 127.0.0.1）。
+    pub sidecar_port: u16,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auth_server_url: "https://yubot.xxbot.org".to_owned(),
+            allow_insecure_auth_url: false,
+            data_dir: None,
+            auto_open_browser: true,
+            sidecar_port: 19100,
+        }
+    }
+}
+
 impl AppConfig {
     /// 从可选 TOML 文件与环境变量加载配置。
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
@@ -292,6 +336,32 @@ impl AppConfig {
         }
         if self.sidecar.enabled && self.sidecar.base_url.trim().is_empty() {
             bail!("sidecar.base_url is required when sidecar.enabled = true");
+        }
+        if self.desktop.enabled {
+            let parsed = url::Url::parse(self.desktop.auth_server_url.trim()).with_context(|| {
+                format!(
+                    "desktop.auth_server_url is not a valid URL: {}",
+                    self.desktop.auth_server_url
+                )
+            })?;
+            let host = parsed.host_str().unwrap_or("");
+            if host.is_empty() {
+                bail!("desktop.auth_server_url must contain a valid host");
+            }
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]";
+            match parsed.scheme() {
+                "https" => {}
+                "http" if self.desktop.allow_insecure_auth_url && is_loopback => {}
+                _ => {
+                    bail!(
+                        "desktop.auth_server_url must use https:// (got {})",
+                        self.desktop.auth_server_url
+                    );
+                }
+            }
         }
         Ok(())
     }

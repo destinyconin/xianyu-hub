@@ -83,6 +83,7 @@ impl TestEnv {
                 max_attempts: None,
             },
             low_stock_alert_cooldown_ms: 60_000,
+            allow_private_external_api: true,
             ..Default::default()
         };
 
@@ -917,14 +918,14 @@ async fn reconciler_discovers_missed_ws_orders_and_refund_never_returns_allocate
         .unwrap();
     let cancelled = env
         .engine
-        .handle_order_refunded(&OrderId::new("ORD-REF-UNBOUND"), Some("买家取消"))
+        .handle_order_refunded(env.account_id, &OrderId::new("ORD-REF-UNBOUND"), Some("买家取消"))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(cancelled.status, DeliveryStatus::Cancelled);
     assert_eq!(env.engine.stock_summary(group_id).await.unwrap().available, 2);
 
-    // 3. 已分配卡密但发送失败的订单退款 -> Refunded，该卡密作废（voided），绝不回流 available
+    // 3. 已分配卡密但发送失败的订单：在途锁定的卡密禁止手动作废或删除；退款后自动作废（voided）绝不回流 available
     mock.upsert_order(sample_order("ORD-REF-BOUND", "b3", "item-rec", 1));
     mock.fail_next(MockOp::SendText, ProtocolError::Network("err".into()));
     env.engine
@@ -935,9 +936,24 @@ async fn reconciler_discovers_missed_ws_orders_and_refund_never_returns_allocate
         )
         .await
         .unwrap();
+    let bound_key_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM card_keys WHERE bound_order_id = 'ORD-REF-BOUND'",
+    )
+    .fetch_one(env.pool.as_sqlite().unwrap())
+    .await
+    .unwrap();
+    assert!(
+        env.engine.repo().void_card_key(bound_key_id, 999_000).await.is_err(),
+        "in-flight allocated key must reject manual void"
+    );
+    assert!(
+        env.engine.delete_card_key(bound_key_id).await.is_err(),
+        "in-flight allocated key must reject deletion"
+    );
+
     let refunded = env
         .engine
-        .handle_order_refunded(&OrderId::new("ORD-REF-BOUND"), Some("买家退款"))
+        .handle_order_refunded(env.account_id, &OrderId::new("ORD-REF-BOUND"), Some("买家退款"))
         .await
         .unwrap()
         .unwrap();
@@ -948,4 +964,22 @@ async fn reconciler_discovers_missed_ws_orders_and_refund_never_returns_allocate
     assert_eq!(final_stock.voided, 1);    // REC-2 作废，不回池
     assert_eq!(final_stock.available, 1); // 仅剩 REC-3
     assert_eq!(final_stock.allocated, 0);
+
+    // 4. 已发出（且订单已终态）与已作废卡密均可安全删除，不影响剩余可用卡密与订单流水
+    let cleaned = env.engine.cleanup_card_keys(group_id, true, true).await.unwrap();
+    assert_eq!(cleaned, 2);
+    let after_clean = env.engine.stock_summary(group_id).await.unwrap();
+    assert_eq!(after_clean.delivered, 0);
+    assert_eq!(after_clean.voided, 0);
+    assert_eq!(after_clean.available, 1);
+
+    // 5. 重复导入模式可写入 10 条相同卡密且逐条独立发卡
+    let rep_sum = env
+        .engine
+        .import_cards_with_options(group_id, &["SAME-CODE".to_owned()], Some("dup-batch"), true, 10)
+        .await
+        .unwrap();
+    assert_eq!(rep_sum.imported, 10);
+    let after_rep = env.engine.stock_summary(group_id).await.unwrap();
+    assert_eq!(after_rep.available, 11);
 }

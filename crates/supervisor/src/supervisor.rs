@@ -10,10 +10,12 @@ use tracing::{error, info, warn};
 use xh_delivery::{AccountProtocolResolver, DeliveryEngine};
 use xh_domain::account::AccountStatus;
 use xh_domain::alert::{AlertCategory, AlertLevel};
-use xh_domain::ids::{AccountId, ItemId};
+use xh_domain::ids::{AccountId, ItemId, OrderId};
 use xh_domain::time::{Clock, SystemClock};
 use xh_notifier::NotifierHub;
-use xh_protocol::{ChatTarget, ProtocolFactory, SendReceipt, XianyuProtocol};
+use xh_protocol::{
+    ChatTarget, ProtocolFactory, RemoteItemDetail, RemoteItemListPage, SendReceipt, XianyuProtocol,
+};
 use xh_responder::ResponderEngine;
 
 use crate::actor::{AccountActor, AccountCommand, ActorDeps, RateLimitedProtocol};
@@ -93,6 +95,126 @@ impl AccountSupervisor {
         self.deps.events_tx.subscribe()
     }
 
+    /// 订单发货完成统一回调（供手动补发与 Reconciler 补发共同调用）：
+    /// 广播实时 WS 通知，并按账号配置触发「发货完成后自动求小红花」。
+    pub async fn on_delivery_completed(
+        &self,
+        account_id: AccountId,
+        order_id: &str,
+        key_count: usize,
+    ) {
+        let _ = self.deps.events_tx.send(SupervisorEvent::DeliveryCompleted {
+            account_id: account_id.0,
+            order_id: order_id.to_owned(),
+            key_count,
+            timestamp_ms: self.deps.clock.now_ms(),
+        });
+
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let (enabled, delay_secs, proto, snapshot, cmd_tx) = {
+                let snap = entry.snapshot.read().unwrap_or_else(|p| p.into_inner());
+                (
+                    snap.status == AccountStatus::Online
+                        && snap.auto_red_flower_enabled
+                        && snap.auto_red_flower_trigger == "after_delivery",
+                    snap.auto_red_flower_delay_secs.max(0) as u64,
+                    entry.protocol.clone(),
+                    entry.snapshot.clone(),
+                    entry.cmd_tx.clone(),
+                )
+            };
+            if enabled {
+                let delivery = self.deps.delivery.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                let oid = OrderId::new(order_id);
+                tokio::spawn(async move {
+                    let now = clock.now_ms();
+                    let claimed = delivery
+                        .repo()
+                        .claim_post_action(
+                            account_id.0,
+                            oid.as_str(),
+                            "red_flower",
+                            Some("after_delivery"),
+                            now + (delay_secs as i64) * 1_000,
+                            now,
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if !claimed {
+                        return;
+                    }
+                    if delay_secs > 0 {
+                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    }
+                    let still_active = {
+                        let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
+                        snap.status == AccountStatus::Online && snap.auto_red_flower_enabled
+                    };
+                    if !still_active {
+                        let ts = clock.now_ms();
+                        let _ = delivery
+                            .repo()
+                            .fail_post_action(
+                                account_id.0,
+                                oid.as_str(),
+                                "red_flower",
+                                "cancelled: account paused or auto_red_flower disabled during delay",
+                                ts,
+                            )
+                            .await;
+                        return;
+                    }
+                    match proto.request_red_flower(&oid).await {
+                        Ok(()) => {
+                            let ts = clock.now_ms();
+                            let _ = delivery
+                                .repo()
+                                .complete_post_action(
+                                    account_id.0,
+                                    oid.as_str(),
+                                    "red_flower",
+                                    Some("after_delivery"),
+                                    ts,
+                                )
+                                .await;
+                            let _ = events_tx.send(SupervisorEvent::RedFlowerSent {
+                                account_id: account_id.0,
+                                order_id: oid.into_inner(),
+                                timestamp_ms: ts,
+                            });
+                        }
+                        Err(e) => {
+                            let ts = clock.now_ms();
+                            let _ = delivery
+                                .repo()
+                                .fail_post_action(
+                                    account_id.0,
+                                    oid.as_str(),
+                                    "red_flower",
+                                    &e.to_string(),
+                                    ts,
+                                )
+                                .await;
+                            if e.is_session_fatal() {
+                                let kind = e
+                                    .risk_kind()
+                                    .unwrap_or(xh_domain::account::RiskKind::Unknown);
+                                let _ = cmd_tx
+                                    .send(AccountCommand::ReportFatalRisk {
+                                        kind,
+                                        detail: e.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     /// 启动时从数据库加载所有 `enabled = true` 的账号并拉起各自 Actor。
     pub async fn load_and_start_all(&self) -> Result<usize, SupervisorError> {
         let list = self.deps.repo.load_enabled_accounts().await?;
@@ -120,7 +242,12 @@ impl AccountSupervisor {
         }
 
         let raw_proto = self.deps.factory.create(&cfg.to_protocol_context())?;
-        let proto = Arc::new(RateLimitedProtocol::new(raw_proto, cfg.rate_limit_per_min));
+        let proto = Arc::new(RateLimitedProtocol::new(
+            account_id,
+            raw_proto,
+            cfg.rate_limit_per_min,
+            self.deps.responder.clone(),
+        ));
         let snapshot = Arc::new(RwLock::new(AccountRuntimeSnapshot {
             account_id: cfg.account_id.0,
             name: cfg.name.clone(),
@@ -132,6 +259,12 @@ impl AccountSupervisor {
             auto_reply_enabled: cfg.auto_reply_enabled,
             auto_delivery_enabled: cfg.auto_delivery_enabled,
             ai_enabled: cfg.ai_enabled,
+            auto_rate_enabled: cfg.auto_rate_enabled,
+            auto_rate_delay_secs: cfg.auto_rate_delay_secs,
+            auto_rate_content: cfg.auto_rate_content.clone(),
+            auto_red_flower_enabled: cfg.auto_red_flower_enabled,
+            auto_red_flower_delay_secs: cfg.auto_red_flower_delay_secs,
+            auto_red_flower_trigger: cfg.auto_red_flower_trigger.clone(),
             rate_limit_per_min: cfg.rate_limit_per_min,
             consecutive_errors: 0,
             reconnect_attempts: 0,
@@ -233,7 +366,7 @@ impl AccountSupervisor {
             .map_err(|_| SupervisorError::ActorStopped(account_id.0))
     }
 
-    /// 从数据库重新加载配置并热更新运行中的 Actor。
+    /// 从数据库重新加载配置并热更新已运行的 Actor（不意外拉起未启动的账号，避免产生脏熔断告警）。
     pub async fn reload_account(&self, account_id: AccountId) -> Result<(), SupervisorError> {
         let cfg = self
             .deps
@@ -247,12 +380,8 @@ impl AccountSupervisor {
                 .send(AccountCommand::UpdateConfig(Box::new(cfg)))
                 .await
                 .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
-            Ok(())
-        } else if cfg.enabled {
-            self.spawn_account(cfg, true)
-        } else {
-            Ok(())
         }
+        Ok(())
     }
 
     /// 停止并移除单个账号（删除账号前调用）。
@@ -297,18 +426,135 @@ impl AccountSupervisor {
         account_id: AccountId,
         item_id: ItemId,
     ) -> Result<(), SupervisorError> {
-        let entry = self
-            .accounts
-            .get(&account_id)
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let (tx, rx) = oneshot::channel();
+            entry
+                .cmd_tx
+                .send(AccountCommand::PolishItem { item_id, reply: tx })
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+            return rx
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+        }
+        let proto = self.get_or_build_protocol(account_id).await?;
+        proto.polish_item(&item_id).await?;
+        Ok(())
+    }
+
+    /// 主动对指定订单发表好评。
+    pub async fn rate_order(
+        &self,
+        account_id: AccountId,
+        order_id: OrderId,
+        content: String,
+    ) -> Result<(), SupervisorError> {
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let (tx, rx) = oneshot::channel();
+            entry
+                .cmd_tx
+                .send(AccountCommand::RateOrder {
+                    order_id,
+                    content,
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+            return rx
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+        }
+        let proto = self.get_or_build_protocol(account_id).await?;
+        proto.rate_buyer(&order_id, &content).await?;
+        let now = self.deps.clock.now_ms();
+        let _ = self
+            .deps
+            .delivery
+            .repo()
+            .complete_post_action(account_id.0, order_id.as_str(), "auto_rate", Some(&content), now)
+            .await;
+        let _ = self.deps.events_tx.send(SupervisorEvent::AutoRateCompleted {
+            account_id: account_id.0,
+            order_id: order_id.into_inner(),
+            timestamp_ms: now,
+        });
+        Ok(())
+    }
+
+    /// 主动向指定订单买家发送「求小红花」。
+    pub async fn request_red_flower(
+        &self,
+        account_id: AccountId,
+        order_id: OrderId,
+    ) -> Result<(), SupervisorError> {
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let (tx, rx) = oneshot::channel();
+            entry
+                .cmd_tx
+                .send(AccountCommand::RequestRedFlower {
+                    order_id,
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+            return rx
+                .await
+                .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
+        }
+        let proto = self.get_or_build_protocol(account_id).await?;
+        proto.request_red_flower(&order_id).await?;
+        let now = self.deps.clock.now_ms();
+        let _ = self
+            .deps
+            .delivery
+            .repo()
+            .complete_post_action(account_id.0, order_id.as_str(), "red_flower", Some("manual"), now)
+            .await;
+        let _ = self.deps.events_tx.send(SupervisorEvent::RedFlowerSent {
+            account_id: account_id.0,
+            order_id: order_id.into_inner(),
+            timestamp_ms: now,
+        });
+        Ok(())
+    }
+
+    /// 获取指定账号的协议客户端（已运行则复用在线实例的限流与动态 Cookie；未运行则按库内加密配置即时构造）。
+    pub async fn get_or_build_protocol(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Arc<dyn XianyuProtocol>, SupervisorError> {
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let proto: Arc<dyn XianyuProtocol> = entry.protocol.clone();
+            return Ok(proto);
+        }
+        let cfg = self
+            .deps
+            .repo
+            .load_account(account_id)
+            .await?
             .ok_or(SupervisorError::AccountNotFound(account_id.0))?;
-        let (tx, rx) = oneshot::channel();
-        entry
-            .cmd_tx
-            .send(AccountCommand::PolishItem { item_id, reply: tx })
-            .await
-            .map_err(|_| SupervisorError::ActorStopped(account_id.0))?;
-        rx.await
-            .map_err(|_| SupervisorError::ActorStopped(account_id.0))?
+        Ok(self.deps.factory.create(&cfg.to_protocol_context())?)
+    }
+
+    /// 分页拉取指定账号在闲鱼上的在售商品列表。
+    pub async fn list_remote_items(
+        &self,
+        account_id: AccountId,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteItemListPage, SupervisorError> {
+        let proto = self.get_or_build_protocol(account_id).await?;
+        Ok(proto.list_remote_items(page, page_size).await?)
+    }
+
+    /// 拉取指定账号下某件闲鱼商品的完整详情与全部 SKU ID/规格明细。
+    pub async fn fetch_remote_item_detail(
+        &self,
+        account_id: AccountId,
+        item_id: &ItemId,
+    ) -> Result<RemoteItemDetail, SupervisorError> {
+        let proto = self.get_or_build_protocol(account_id).await?;
+        Ok(proto.fetch_remote_item_detail(item_id).await?)
     }
 
     pub fn snapshot(&self, account_id: AccountId) -> Option<AccountRuntimeSnapshot> {
@@ -362,6 +608,26 @@ impl AccountProtocolResolver for AccountSupervisor {
             .collect()
     }
 
+    async fn auto_rate_accounts(&self) -> Vec<(AccountId, Arc<dyn XianyuProtocol>, i64, String)> {
+        self.accounts
+            .iter()
+            .filter_map(|e| {
+                let snap = e.snapshot.read().unwrap_or_else(|p| p.into_inner());
+                if snap.status == AccountStatus::Online && snap.auto_rate_enabled {
+                    let proto: Arc<dyn XianyuProtocol> = e.protocol.clone();
+                    Some((
+                        *e.key(),
+                        proto,
+                        snap.auto_rate_delay_secs,
+                        snap.auto_rate_content.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     async fn get_protocol(&self, account_id: AccountId) -> Option<Arc<dyn XianyuProtocol>> {
         self.accounts.get(&account_id).and_then(|e| {
             let snap = e.snapshot.read().unwrap_or_else(|p| p.into_inner());
@@ -372,5 +638,37 @@ impl AccountProtocolResolver for AccountSupervisor {
                 None
             }
         })
+    }
+
+    async fn notify_delivery_completed(
+        &self,
+        account_id: AccountId,
+        order_id: &str,
+        key_count: usize,
+    ) {
+        self.on_delivery_completed(account_id, order_id, key_count)
+            .await;
+    }
+
+    async fn notify_auto_rated(&self, account_id: AccountId, order_id: &str) {
+        let _ = self.deps.events_tx.send(SupervisorEvent::AutoRateCompleted {
+            account_id: account_id.0,
+            order_id: order_id.to_owned(),
+            timestamp_ms: self.deps.clock.now_ms(),
+        });
+    }
+
+    async fn notify_fatal_error(
+        &self,
+        account_id: AccountId,
+        kind: xh_domain::account::RiskKind,
+        detail: String,
+    ) {
+        if let Some(entry) = self.accounts.get(&account_id) {
+            let _ = entry
+                .cmd_tx
+                .send(AccountCommand::ReportFatalRisk { kind, detail })
+                .await;
+        }
     }
 }

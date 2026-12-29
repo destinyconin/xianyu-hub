@@ -41,9 +41,10 @@ impl std::fmt::Debug for DeliveryEngine {
 
 impl DeliveryEngine {
     pub fn new(repo: DeliveryRepo, cfg: DeliveryEngineConfig) -> Self {
+        let external = ExternalCardClient::with_allow_private(cfg.allow_private_external_api);
         Self {
             repo,
-            external: ExternalCardClient::new(),
+            external,
             alerts: Arc::new(NoopAlertSink),
             clock: Arc::new(SystemClock),
             cfg,
@@ -83,7 +84,43 @@ impl DeliveryEngine {
         low_stock_threshold: i64,
     ) -> Result<CardGroup, DeliveryError> {
         self.repo
-            .create_card_group(name, description, low_stock_threshold, self.clock.now_ms())
+            .create_card_group_with_owner(None, name, description, low_stock_threshold, self.clock.now_ms())
+            .await
+    }
+
+    pub async fn create_card_group_with_owner(
+        &self,
+        owner_user_id: Option<i64>,
+        name: &str,
+        description: Option<&str>,
+        low_stock_threshold: i64,
+    ) -> Result<CardGroup, DeliveryError> {
+        self.repo
+            .create_card_group_with_owner(
+                owner_user_id,
+                name,
+                description,
+                low_stock_threshold,
+                self.clock.now_ms(),
+            )
+            .await
+    }
+
+    pub async fn update_card_group(
+        &self,
+        group_id: i64,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        low_stock_threshold: Option<i64>,
+    ) -> Result<Option<CardGroup>, DeliveryError> {
+        self.repo
+            .update_card_group(
+                group_id,
+                name,
+                description,
+                low_stock_threshold,
+                self.clock.now_ms(),
+            )
             .await
     }
 
@@ -98,8 +135,50 @@ impl DeliveryEngine {
             .await
     }
 
+    pub async fn import_cards_with_options(
+        &self,
+        group_id: i64,
+        raw_lines: &[String],
+        import_batch: Option<&str>,
+        allow_duplicate: bool,
+        repeat_count: usize,
+    ) -> Result<ImportSummary, DeliveryError> {
+        self.repo
+            .import_cards_with_options(
+                group_id,
+                raw_lines,
+                import_batch,
+                allow_duplicate,
+                repeat_count,
+                self.clock.now_ms(),
+            )
+            .await
+    }
+
     pub async fn stock_summary(&self, group_id: i64) -> Result<StockSummary, DeliveryError> {
         self.repo.stock_summary(group_id).await
+    }
+
+    pub async fn stock_summaries_batch(
+        &self,
+        groups: &[(i64, i64)],
+    ) -> Result<Vec<StockSummary>, DeliveryError> {
+        self.repo.stock_summaries_batch(groups).await
+    }
+
+    pub async fn delete_card_key(&self, card_key_id: i64) -> Result<(), DeliveryError> {
+        self.repo.delete_card_key(card_key_id).await
+    }
+
+    pub async fn cleanup_card_keys(
+        &self,
+        group_id: i64,
+        include_delivered: bool,
+        include_voided: bool,
+    ) -> Result<u64, DeliveryError> {
+        self.repo
+            .cleanup_card_keys(group_id, include_delivered, include_voided)
+            .await
     }
 
     pub async fn upsert_binding(
@@ -166,6 +245,7 @@ impl DeliveryEngine {
             protocol,
             event.session_id.as_ref().map(|s| s.as_str()),
             true,
+            false,
         )
         .await
     }
@@ -231,7 +311,7 @@ impl DeliveryEngine {
             };
 
             let outcome = self
-                .drive_record(claimed, &owner, protocol, Some(session_id.as_str()), false)
+                .drive_record(claimed, &owner, protocol, Some(session_id.as_str()), false, false)
                 .await?;
             outcomes.push(outcome);
         }
@@ -239,20 +319,49 @@ impl DeliveryEngine {
         Ok(outcomes)
     }
 
-    /// 处理订单退款事件：未绑定内容置 `Cancelled`，已绑定内容置 `Refunded` 且已分配卡密作废（永不回池）。
+    /// 处理已核实归属的订单退款事件：未绑定内容置 `Cancelled`，已绑定内容置 `Refunded` 且已分配卡密作废（永不回池）。
     pub async fn handle_order_refunded(
         &self,
+        account_id: AccountId,
         order_id: &OrderId,
         reason: Option<&str>,
     ) -> Result<Option<DeliveryRecord>, DeliveryError> {
         let updated = self
             .repo
-            .mark_refunded(order_id.as_str(), reason, self.clock.now_ms())
+            .mark_refunded(account_id.0, order_id.as_str(), reason, self.clock.now_ms())
             .await?;
         if let Some(ref rec) = updated {
-            info!(order_id = %order_id, status = %rec.status, "order refund processed");
+            info!(account_id = %account_id, order_id = %order_id, status = %rec.status, "order refund processed");
         }
         Ok(updated)
+    }
+
+    /// 面向实时 WS `OrderRefunded` 推送的二次复核入口：
+    /// 先通过 `protocol.fetch_order_detail` 核实远端真实订单状态确实为 `Refunding` / `Closed`，
+    /// 再按 `account_id` 隔离落库，彻底杜绝恶意/伪造消息作废卡密。
+    pub async fn handle_verified_order_refunded(
+        &self,
+        account_id: AccountId,
+        protocol: &dyn XianyuProtocol,
+        order_id: &OrderId,
+        reason: Option<&str>,
+    ) -> Result<Option<DeliveryRecord>, DeliveryError> {
+        let detail = protocol.fetch_order_detail(order_id).await?;
+        match detail.status {
+            RemoteOrderStatus::Refunding | RemoteOrderStatus::Closed => {
+                self.handle_order_refunded(account_id, order_id, reason)
+                    .await
+            }
+            other => {
+                warn!(
+                    account_id = %account_id,
+                    order_id = %order_id,
+                    remote_status = other.as_str(),
+                    "ignoring unverified websocket refund event because remote order is not refunding/closed"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// 管理后台手动补发（针对 `ManualInterventionRequired` / `DeliveryFailed` / `RetryPending` 订单）。
@@ -275,7 +384,7 @@ impl DeliveryEngine {
                 now,
             )
             .await?;
-        self.drive_record(record, &owner, protocol, None, false)
+        self.drive_record(record, &owner, protocol, None, false, true)
             .await
     }
 
@@ -286,7 +395,8 @@ impl DeliveryEngine {
         owner: &str,
         protocol: &dyn XianyuProtocol,
     ) -> Result<DeliveryOutcome, DeliveryError> {
-        self.drive_record(record, owner, protocol, None, true).await
+        self.drive_record(record, owner, protocol, None, true, false)
+            .await
     }
 
     // =========================================================================
@@ -300,9 +410,11 @@ impl DeliveryEngine {
         protocol: &dyn XianyuProtocol,
         fallback_session_id: Option<&str>,
         check_confirmation: bool,
+        is_manual: bool,
     ) -> Result<DeliveryOutcome, DeliveryError> {
         let order_id = OrderId::new(record.order_id.clone());
         let mut item_title_opt: Option<String> = None;
+        let mut sku_id_opt: Option<String> = None;
 
         // ---------------------------------------------------------------------
         // Step 0: 补齐订单详情（首次或上次在拉详情阶段失败时执行）
@@ -333,6 +445,7 @@ impl DeliveryEngine {
                             RemoteOrderStatus::Refunding | RemoteOrderStatus::Closed => {
                                 self.repo
                                     .mark_refunded(
+                                        record.account_id,
                                         &record.order_id,
                                         Some("remote order closed/refunding"),
                                         self.clock.now_ms(),
@@ -347,6 +460,7 @@ impl DeliveryEngine {
                         }
                     }
                     item_title_opt = detail.item_title.clone();
+                    sku_id_opt = detail.sku_id.clone();
                     record = self
                         .repo
                         .sync_order_detail(
@@ -370,6 +484,42 @@ impl DeliveryEngine {
             .item_id
             .clone()
             .unwrap_or_default();
+
+        // ---------------------------------------------------------------------
+        // Step 0.5: 补全缺失的聊天会话 session_id（order.detail 接口不返回 sessionId，
+        //           优先从 WS fallback 或本地 conversations 表按 buyer_id + item_id 反查）
+        // ---------------------------------------------------------------------
+        if record
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            let mut resolved_session = fallback_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if resolved_session.is_none() {
+                if let Some(buyer_id) = record.buyer_id.as_deref() {
+                    resolved_session = self
+                        .repo
+                        .find_session_id_for_buyer(
+                            record.account_id,
+                            buyer_id,
+                            (!item_id.is_empty()).then_some(item_id.as_str()),
+                        )
+                        .await?;
+                }
+            }
+            if let Some(sid) = resolved_session {
+                record = self
+                    .repo
+                    .update_record_session_id(record.id, record.version, &sid, self.clock.now_ms())
+                    .await?;
+            }
+        }
+
         let item_policy = if !item_id.is_empty() {
             self.repo.get_item_policy(record.account_id, &item_id).await?
         } else {
@@ -383,11 +533,24 @@ impl DeliveryEngine {
         // Step 1: 商品自动发货开关与「发货确认语句防刷」检查
         // ---------------------------------------------------------------------
         if !record.progress().content_bound {
-            if item_policy.as_ref().is_some_and(|p| !p.auto_delivery_enabled) {
+            if !is_manual && item_policy.as_ref().is_some_and(|p| !p.auto_delivery_enabled) {
                 self.repo
                     .delete_unpaid_placeholder(record.id, owner, record.version)
                     .await?;
                 return Ok(DeliveryOutcome::AutoDeliveryDisabled { order_id });
+            }
+
+            // 在锁卡/扣卡前先确认已具备发消息所需的 session_id + buyer_id；
+            // 若尚未收到聊天会话推送，先进入可重试状态，绝不提前锁定卡密或直接转人工！
+            if chat_target_from_record(&record).is_none() {
+                return self
+                    .record_failure(
+                        &record,
+                        "resolve_session",
+                        "尚未获取到该买家的聊天会话 ID（session_id），等待会话同步后自动重试",
+                        false,
+                    )
+                    .await;
             }
 
             if check_confirmation
@@ -436,7 +599,12 @@ impl DeliveryEngine {
         if !record.progress().content_bound {
             let binding = match self
                 .repo
-                .resolve_binding(record.account_id, &item_id, record.sku_name.as_deref())
+                .resolve_binding_for_order(
+                    record.account_id,
+                    &item_id,
+                    sku_id_opt.as_deref(),
+                    record.sku_name.as_deref(),
+                )
                 .await?
             {
                 Some(b) => b,
@@ -603,7 +771,29 @@ impl DeliveryEngine {
         if !record.progress().message_sent {
             let secrets = match bound_secrets {
                 Some(s) => s,
-                None => self.repo.load_bound_secrets(&record).await?,
+                None => match self.repo.load_bound_secrets(&record).await {
+                    Ok(s) if !s.is_empty() => s,
+                    Ok(_) => {
+                        return self
+                            .record_failure(
+                                &record,
+                                "load_bound_secrets",
+                                "已绑定发货内容为空，禁止向买家发送空卡密，已转人工介入",
+                                true,
+                            )
+                            .await;
+                    }
+                    Err(e) => {
+                        return self
+                            .record_failure(
+                                &record,
+                                "load_bound_secrets",
+                                &format!("读取已绑定卡密失败：{e}"),
+                                true,
+                            )
+                            .await;
+                    }
+                },
             };
             if binding_opt.is_none() {
                 if let Some(bid) = record.binding_id {
@@ -621,7 +811,7 @@ impl DeliveryEngine {
                         &record,
                         "send_message",
                         "missing session_id/buyer_id when sending delivery message",
-                        true,
+                        false,
                     )
                     .await;
             };
@@ -649,6 +839,41 @@ impl DeliveryEngine {
                             self.clock.now_ms(),
                         )
                         .await?;
+                    // 若绑定配置了附加图片（fixed_image_url），尽力补发图片消息，失败仅记告警不回滚已发出的卡密文本
+                    if let Some(img_url) = binding_opt
+                        .as_ref()
+                        .and_then(|b| b.fixed_image_url.as_deref())
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                    {
+                        match crate::external::fetch_public_image_bytes(
+                            img_url,
+                            Duration::from_secs(10),
+                            5 * 1024 * 1024,
+                            self.cfg.allow_private_external_api,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => {
+                                if let Err(e) = protocol.send_image_message(&target, &bytes).await {
+                                    warn!(
+                                        account_id = record.account_id,
+                                        order_id = %record.order_id,
+                                        error = %e,
+                                        "failed sending fixed_image_url attachment after card text"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    account_id = record.account_id,
+                                    order_id = %record.order_id,
+                                    error = %e,
+                                    "failed downloading fixed_image_url attachment"
+                                );
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     return self

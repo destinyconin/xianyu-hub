@@ -19,7 +19,10 @@ pub mod types;
 
 pub use engine::DeliveryEngine;
 pub use error::DeliveryError;
-pub use external::{ExternalCardClient, ExternalFetchRequest};
+pub use external::{
+    fetch_public_image_bytes, is_forbidden_ip, validate_public_host_port, validate_public_url,
+    ExternalCardClient, ExternalFetchRequest,
+};
 pub use reconciler::DeliveryReconciler;
 pub use repo::{AllocationResult, ClaimOutcome, DeliveryAttempt, DeliveryRepo};
 pub use template::{matches_confirmation_keywords, render_delivery_message, TemplateContext};

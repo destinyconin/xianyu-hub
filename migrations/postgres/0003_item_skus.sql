@@ -1,0 +1,5 @@
+-- 为商品表增加主图、库存、SKU 明细与详情缓存（增量扩展，兼容已有数据库）
+ALTER TABLE items ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS quantity BIGINT;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS skus_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE items ADD COLUMN IF NOT EXISTS detail_json TEXT;

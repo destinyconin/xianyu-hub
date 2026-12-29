@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+# ==============================================================================
+# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.0.exe）
+# 用法：
+#   docker build -f desktop/Dockerfile.windows --output type=local,dest=./dist .
+# ==============================================================================
+FROM rust:1-bookworm AS win-builder
+
+ARG APP_VERSION=0.1.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc-mingw-w64-x86-64 \
+    g++-mingw-w64-x86-64 \
+    binutils-mingw-w64-x86-64 \
+    nsis \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-pc-windows-gnu
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY sidecar ./sidecar
+COPY desktop ./desktop
+COPY crates ./crates
+
+ENV CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+    CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ \
+    AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar \
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --target x86_64-pc-windows-gnu \
+        --bin xianyu-hub --bin xianyu-hub-desktop && \
+    mkdir -p /out && \
+    cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub.exe /out/xianyu-hub.exe && \
+    cp /app/target/x86_64-pc-windows-gnu/release/xianyu-hub-desktop.exe /out/xianyu-hub-desktop.exe && \
+    makensis -V3 \
+        -DAPP_VERSION=${APP_VERSION} \
+        -DDIST_BIN_DIR=/out \
+        -DOUT_FILE=/out/XianyuHub-Setup-v${APP_VERSION}.exe \
+        /app/desktop/installer.nsi && \
+    cd /out && \
+    sha256sum XianyuHub-Setup-v${APP_VERSION}.exe xianyu-hub.exe xianyu-hub-desktop.exe > SHA256SUMS.txt
+
+FROM scratch AS export
+COPY --from=win-builder /out/ /

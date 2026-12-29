@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
@@ -11,25 +11,23 @@ use xh_delivery::{
     DeliveryEngine, DeliveryEngineConfig, DeliveryReconciler, DeliveryRepo, ReconcilerConfig,
 };
 use xh_domain::crypto::Crypto;
-use xh_domain::secret::SecretString;
 use xh_notifier::{NotifierHub, NotifierHubConfig, RecordingChannel};
-use xh_protocol::mock::MockProtocolFactory;
 use xh_protocol::web::{WebClientConfig, WebProtocolFactory};
-use xh_protocol::RouterProtocolFactory;
 use xh_responder::{ResponderConfig, ResponderEngine, ResponderRepo};
 use xh_session_keeper::manual::ManualCookieRefresher;
 use xh_storage::{DatabaseConfig, DbPool};
 use xh_supervisor::{AccountRepo, AccountSupervisor, SupervisorConfig};
 use xianyu_hub::api;
+use xianyu_hub::api::auth::ensure_bootstrap_admin;
 use xianyu_hub::api::state::AppState;
 use xianyu_hub::config::ServerConfig;
-
-const ADMIN_TOKEN: &str = "test-super-secret-admin-token";
+use xianyu_hub::desktop::{
+    DesktopEnvManager, DesktopPaths, DynamicSessionRefresher, RemoteAuthClient,
+};
 
 struct ApiHarness {
     _dir: TempDir,
     app: Router,
-    state: AppState,
 }
 
 impl ApiHarness {
@@ -38,6 +36,10 @@ impl ApiHarness {
         let pool = DbPool::connect(&DatabaseConfig::sqlite_file(&dir.path().join("api.db")))
             .await
             .unwrap();
+        ensure_bootstrap_admin(&pool, "admin", "AdminPass#2026")
+            .await
+            .unwrap();
+
         let crypto = Crypto::from_master_key(&[21u8; 32]);
         let alerts = RecordingChannel::new();
         let notifier = NotifierHub::new(
@@ -51,10 +53,7 @@ impl ApiHarness {
 
         let delivery = DeliveryEngine::new(
             DeliveryRepo::new(pool.clone(), crypto.clone()),
-            DeliveryEngineConfig {
-                default_max_retries: 1, // 1 次失败即转人工，方便测试手动补发接口
-                ..Default::default()
-            },
+            DeliveryEngineConfig::default(),
         )
         .with_alert_sink(Arc::new(notifier.clone()));
 
@@ -64,22 +63,15 @@ impl ApiHarness {
         )
         .with_delivery(delivery.clone());
 
-        let mock_factory = MockProtocolFactory::new();
-        let web_factory = WebProtocolFactory::skeleton(WebClientConfig::default());
-        let router_factory = Arc::new(RouterProtocolFactory::new(
-            Arc::new(web_factory),
-            Arc::new(mock_factory.clone()),
-        ));
-
+        let web_factory = Arc::new(WebProtocolFactory::goofish(WebClientConfig::default()));
         let supervisor = AccountSupervisor::new(
             SupervisorConfig::default(),
-            router_factory,
+            web_factory,
             AccountRepo::new(pool.clone(), crypto.clone()),
             delivery.clone(),
             responder.clone(),
             notifier.clone(),
         );
-
         let reconciler = DeliveryReconciler::new(
             delivery.clone(),
             Arc::new(supervisor.clone()),
@@ -94,513 +86,865 @@ impl ApiHarness {
             notifier,
             supervisor,
             reconciler,
-            mock_factory,
             Arc::new(ManualCookieRefresher),
             false,
-            Some(SecretString::new(ADMIN_TOKEN)),
+            None,
+            false,
+            24,
         );
-        let app = api::build_router(state.clone(), &ServerConfig::default());
-        Self {
-            _dir: dir,
-            app,
-            state,
-        }
+        let app = api::build_router(state, &ServerConfig::default());
+        Self { _dir: dir, app }
     }
 
     async fn call(
         &self,
         method: Method,
         uri: &str,
-        auth: bool,
+        cookie: Option<&str>,
         body: Option<Value>,
-    ) -> (StatusCode, Value) {
+    ) -> (StatusCode, Value, Option<String>) {
         let mut builder = Request::builder().method(method).uri(uri);
-        if auth {
-            builder = builder.header("Authorization", format!("Bearer {ADMIN_TOKEN}"));
+        if let Some(c) = cookie {
+            builder = builder.header(COOKIE, c);
         }
         let req = match body {
             Some(v) => builder
-                .header("Content-Type", "application/json")
+                .header("content-type", "application/json")
                 .body(Body::from(v.to_string()))
                 .unwrap(),
             None => builder.body(Body::empty()).unwrap(),
         };
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        let set_cookie = resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, json)
+        (status, json, set_cookie)
     }
 }
 
-/// 端到端管理 API 集成测试：
-/// 鉴权 -> OpenAPI -> 账号 CRUD/启停 -> 卡密导入/脱敏查询/绑定 -> 规则管理 ->
-/// Mock 聊天自动回复 -> Mock 5 次重复付款幂等发卡 -> 异常单手动补发 -> 风控熔断与告警确认 -> 统计总览。
 #[tokio::test]
-async fn end_to_end_admin_api_flow() {
+async fn invite_only_registration_rbac_isolation_and_no_mock_routes() {
     let h = ApiHarness::new().await;
 
-    // 1. 内嵌 Web 管理台静态资源、/healthz 与 /openapi.json 免鉴权；业务接口未带 Token 返回 401
-    for (path, expected_ct, marker) in [
-        ("/", "text/html", "xianyu-hub"),
-        ("/assets/styles.css", "text/css", ".app-shell"),
-        ("/assets/app.js", "application/javascript", "xianyu_admin_token"),
-    ] {
-        let resp = h
-            .app
-            .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "path {path}");
-        let ct = resp
-            .headers()
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(ct.contains(expected_ct), "{path} content-type={ct}");
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains(marker), "{path} missing marker {marker}");
-    }
-
-    let (st, health) = h.call(Method::GET, "/healthz", false, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(health["status"], "ok");
-
-    let (st, spec) = h.call(Method::GET, "/openapi.json", false, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(spec["openapi"], "3.0.3");
-
-    let (st, _) = h.call(Method::GET, "/api/v1/stats/overview", false, None).await;
+    // 1. 未登录访问受保护接口返回 401；OpenAPI 仅管理员可见（未登录 401）；Mock 路由已移除返回 404
+    let (st, _, _) = h.call(Method::GET, "/api/v1/stats/overview", None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 2. 创建 Mock 账号（Cookie + 带密码的代理，延时设为 0 便于快速断言）
-    let (st, acc) = h
+    let (st, _, _) = h.call(Method::GET, "/openapi.json", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = h
+        .call(Method::POST, "/api/v1/mock/accounts/1/chat", None, Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. 无邀请码 / 假邀请码注册均被拒绝
+    let (st, _, _) = h
         .call(
             Method::POST,
-            "/api/v1/accounts",
-            true,
+            "/api/v1/auth/register",
+            None,
             Some(json!({
-                "name": "API测试店",
-                "protocol_kind": "mock",
-                "cookie": "cookie2=secret_val; unb=888001",
-                "proxy_url": "socks5://proxyuser:proxypass@10.1.1.1:1080",
-                "reply_delay_min_ms": 0,
-                "reply_delay_max_ms": 0,
-                "delivery_delay_min_ms": 0,
-                "delivery_delay_max_ms": 0,
-                "rate_limit_per_min": 120,
-                "auto_start": true
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{acc}");
-    let acc_id = acc["id"].as_i64().unwrap();
-    assert_eq!(acc["has_cookie"], true);
-    assert_eq!(acc["xianyu_user_id"], "888001");
-    assert!(!acc["proxy_safe"].as_str().unwrap().contains("proxypass"));
-    assert!(acc["proxy_safe"].as_str().unwrap().contains("***"));
-
-    // 等待账号上线
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let (_, list) = h.call(Method::GET, "/api/v1/accounts", true, None).await;
-        if list[0]["status"] == "online" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // 3. 新建卡密分组、批量导入去重、校验打码查询、绑定商品
-    let (st, grp) = h
-        .call(
-            Method::POST,
-            "/api/v1/card-groups",
-            true,
-            Some(json!({ "name": "api-vip", "low_stock_threshold": 2 })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let grp_id = grp["id"].as_i64().unwrap();
-
-    let (st, imp) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/card-groups/{grp_id}/import"),
-            true,
-            Some(json!({
-                "text": "API-KEY-1001\n\nAPI-KEY-1001\nAPI-KEY-1002\nAPI-KEY-1003",
-                "import_batch": "b1"
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(imp["imported"], 3);
-    assert_eq!(imp["duplicates"], 1);
-    assert_eq!(imp["empty_skipped"], 1);
-
-    let (st, keys) = h
-        .call(Method::GET, &format!("/api/v1/card-groups/{grp_id}/keys"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(keys.as_array().unwrap().len(), 3);
-    for k in keys.as_array().unwrap() {
-        let masked = k["secret_masked"].as_str().unwrap();
-        assert!(masked.contains("***"), "keys endpoint must mask secrets: {masked}");
-        assert!(!masked.contains("KEY-100"));
-    }
-
-    let (st, _) = h
-        .call(
-            Method::PUT,
-            &format!("/api/v1/accounts/{acc_id}/items/item-api"),
-            true,
-            Some(json!({ "title": "API测试月卡" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, items) = h
-        .call(Method::GET, &format!("/api/v1/accounts/{acc_id}/items"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(items.as_array().unwrap().len(), 1);
-    assert_eq!(items[0]["item_id"], "item-api");
-
-    let (st, binding) = h
-        .call(
-            Method::PUT,
-            "/api/v1/bindings",
-            true,
-            Some(json!({
-                "account_id": acc_id,
-                "item_id": "item-api",
-                "sku_key": "",
-                "source_type": "card_pool",
-                "card_group_id": grp_id,
-                "keys_per_unit": 1,
-                "message_template": "发货卡密：{card_keys}"
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let binding_id = binding["id"].as_i64().unwrap();
-
-    // 4. 添加回复规则并通过 Mock 调试接口模拟买家咨询
-    let (st, _) = h
-        .call(
-            Method::POST,
-            "/api/v1/rules",
-            true,
-            Some(json!({
-                "account_id": acc_id,
-                "layer": "keyword",
-                "match_type": "contains",
-                "pattern": "秒发",
-                "reply_content": "您好{buyer_nick}，24小时自动秒发！"
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/accounts/{acc_id}/chat"),
-            true,
-            Some(json!({
-                "session_id": "s-chat-1",
-                "buyer_id": "buyer-chat-1",
-                "text": "请问拍下秒发吗？"
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    // 5. 通过 Mock 调试接口模拟同一订单 5 次重复付款推送 -> 幂等仅发 1 张卡密
-    let (st, pay_res) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/accounts/{acc_id}/payment"),
-            true,
-            Some(json!({
-                "order_id": "ORD-API-DUP-1",
-                "buyer_id": "buyer-pay-1",
-                "item_id": "item-api",
-                "item_title": "API测试月卡",
-                "quantity": 1,
-                "pushes": 5
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pay_res["pushed_events"], 5);
-
-    // 轮询等待异步 Actor 完成回复与发货
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (_, outbox) = h
-            .call(Method::GET, &format!("/api/v1/mock/accounts/{acc_id}/outbox"), true, None)
-            .await;
-        let msgs = outbox["messages"].as_array().unwrap().len();
-        let ships = outbox["shipments"].as_array().unwrap().len();
-        if msgs >= 2 && ships >= 1 {
-            assert_eq!(msgs, 2, "must have exactly 1 chat reply + 1 delivery message: {outbox}");
-            assert_eq!(ships, 1, "must confirm shipment exactly once");
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for outbox: {outbox}");
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    let (st, ord) = h.call(Method::GET, "/api/v1/orders/ORD-API-DUP-1", true, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ord["record"]["status"], "completed");
-    assert_eq!(ord["record"]["key_count"], 1);
-
-    // 6. 通过 REST 故障注入接口构造发送失败转人工订单，再通过 REST 接口手动触发补发
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/accounts/{acc_id}/fault"),
-            true,
-            Some(json!({ "op": "send_text", "times": 1, "message": "temporary error" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/accounts/{acc_id}/payment"),
-            true,
-            Some(json!({
-                "order_id": "ORD-API-FAIL-1",
-                "buyer_id": "buyer-fail-1",
-                "item_id": "item-api",
-                "quantity": 1
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (_, attention) = h
-            .call(Method::GET, "/api/v1/orders?attention=true", true, None)
-            .await;
-        if attention
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|o| o["order_id"] == "ORD-API-FAIL-1" && o["status"] == "manual_intervention_required")
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for manual_intervention order");
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    let (st, retry_res) = h
-        .call(
-            Method::POST,
-            "/api/v1/orders/ORD-API-FAIL-1/retry",
-            true,
-            Some(json!({ "reset_retry_count": true })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{retry_res}");
-    assert_eq!(retry_res["result"], "completed");
-
-    // 7. 总览统计接口验证：今日发货 2 单、2 张卡、剩余 1 张卡
-    let (st, stats) = h.call(Method::GET, "/api/v1/stats/overview", true, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(stats["accounts_summary"]["online"], 1);
-    assert_eq!(stats["today_delivered_orders"], 2);
-    assert_eq!(stats["today_delivered_keys"], 2);
-    assert_eq!(stats["card_stocks"][0]["available"], 1);
-
-    // 8. 注入滑块风控 -> 熔断 RiskPaused -> 查询告警并确认
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/accounts/{acc_id}/risk"),
-            true,
-            Some(json!({ "kind": "slider_captcha", "detail": "RGV587" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (_, list) = h.call(Method::GET, "/api/v1/accounts", true, None).await;
-        if list[0]["status"] == "risk_paused" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for risk_paused");
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let alert_id = loop {
-        let (st, alerts) = h
-            .call(
-                Method::GET,
-                &format!("/api/v1/alerts?account_id={acc_id}&category=risk&unacknowledged=true"),
-                true,
-                None,
-            )
-            .await;
-        assert_eq!(st, StatusCode::OK);
-        if let Some(risk_alert) = alerts.as_array().unwrap().first() {
-            break risk_alert["id"].as_i64().unwrap();
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for risk alert to be logged");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-
-    let (st, ack) = h
-        .call(Method::POST, &format!("/api/v1/alerts/{alert_id}/ack"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ack["acknowledged"], true);
-
-    // 9. 验证编辑账号切换 protocol_kind (mock -> web) 与删除发货绑定
-    let (st, switched) = h
-        .call(
-            Method::PATCH,
-            &format!("/api/v1/accounts/{acc_id}"),
-            true,
-            Some(json!({ "protocol_kind": "web" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(switched["protocol_kind"], "web");
-
-    let (st, del_b) = h
-        .call(Method::DELETE, &format!("/api/v1/bindings/{binding_id}"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(del_b["deleted"], true);
-
-    h.state.supervisor.shutdown_all().await;
-}
-
-/// 扫码新增账号闭环集成测试：
-/// 查询能力 -> 发起扫码 -> 轮询 pending -> 模拟扫码 scanned -> 确认登录签发一次性 login_ticket
-/// （校验响应不泄露 Cookie 原文）-> 携带 ticket 新增账号自动回填 UID/昵称/加密 Cookie -> 重放票据被拒。
-#[tokio::test]
-async fn qr_login_ticket_creates_account_and_is_single_use() {
-    let h = ApiHarness::new().await;
-
-    let (st, caps) = h.call(Method::GET, "/api/v1/qr/capabilities", true, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(caps["sidecar_enabled"], false);
-    assert_eq!(caps["mock_qr_supported"], true);
-
-    let (st, started) = h
-        .call(
-            Method::POST,
-            "/api/v1/qr/start",
-            true,
-            Some(json!({ "mode": "mock" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{started}");
-    let token = started["session_token"].as_str().unwrap().to_owned();
-    assert!(started["qr_image_data_uri"]
-        .as_str()
-        .unwrap()
-        .starts_with("data:image/svg+xml;base64,"));
-
-    let (st, p1) = h
-        .call(Method::GET, &format!("/api/v1/qr/{token}"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(p1["status"], "pending");
-
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/qr/{token}/action"),
-            true,
-            Some(json!({ "action": "scan" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, p2) = h
-        .call(Method::GET, &format!("/api/v1/qr/{token}"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(p2["status"], "scanned");
-
-    let (st, _) = h
-        .call(
-            Method::POST,
-            &format!("/api/v1/mock/qr/{token}/action"),
-            true,
-            Some(json!({
-                "action": "confirm",
-                "nick": "扫码旗舰店",
-                "xianyu_user_id": "220998877"
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, confirmed) = h
-        .call(Method::GET, &format!("/api/v1/qr/{token}"), true, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(confirmed["status"], "confirmed");
-    assert_eq!(confirmed["nick"], "扫码旗舰店");
-    assert_eq!(confirmed["xianyu_user_id"], "220998877");
-    assert_eq!(confirmed["has_core_cookies"], true);
-    // 响应体中严禁出现原始 cookie 明文值
-    let body_str = confirmed.to_string();
-    assert!(!body_str.contains("mock_c2_"), "raw cookie must not leak to browser: {body_str}");
-    let ticket = confirmed["login_ticket"].as_str().unwrap().to_owned();
-
-    // 使用扫码票据创建账号：自动加密保存 Cookie 并写入 UID / 昵称
-    let (st, acc) = h
-        .call(
-            Method::POST,
-            "/api/v1/accounts",
-            true,
-            Some(json!({
-                "name": "扫码旗舰店",
-                "protocol_kind": "mock",
-                "qr_login_ticket": ticket,
-                "auto_start": true
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{acc}");
-    assert_eq!(acc["has_cookie"], true);
-    assert_eq!(acc["xianyu_user_id"], "220998877");
-    assert_eq!(acc["nick"], "扫码旗舰店");
-
-    // 同一一次性票据重放必须被拒绝
-    let (st, _) = h
-        .call(
-            Method::POST,
-            "/api/v1/accounts",
-            true,
-            Some(json!({
-                "name": "重放测试号",
-                "protocol_kind": "mock",
-                "qr_login_ticket": ticket,
-                "auto_start": false
+                "username": "alice",
+                "password": "Password123!",
+                "invite_code": "INVALID-CODE"
             })),
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    h.state.supervisor.shutdown_all().await;
+    // 3. 管理员登录并签发 1 次性邀请码
+    let (st, _, admin_cookie) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "username": "admin", "password": "AdminPass#2026" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie.expect("session cookie");
+
+    let (st, inv_resp, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&admin_cookie),
+            Some(json!({ "note": "给 Alice", "count": 1, "max_uses": 1, "expires_in_days": 7 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let code = inv_resp["invites"][0]["code"].as_str().unwrap().to_owned();
+
+    // 4. Alice 使用邀请码注册成功，第二次再用同一个一次性邀请码失败
+    let (st, _, alice_cookie) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "alice",
+                "password": "AlicePassword1!",
+                "invite_code": code,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_cookie = alice_cookie.expect("alice cookie");
+
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "bob",
+                "password": "BobPassword1!",
+                "invite_code": code,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. 普通用户访问管理员接口（用户管理/邀请码管理/OpenAPI）返回 403，管理员访问 OpenAPI 返回 200
+    let (st, _, _) = h
+        .call(Method::GET, "/api/v1/admin/users", Some(&alice_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = h
+        .call(Method::GET, "/openapi.json", Some(&alice_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = h
+        .call(Method::GET, "/openapi.json", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&alice_cookie),
+            Some(json!({ "count": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5b. 邀请码 expires_in_days <= 0 必须拒绝
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&admin_cookie),
+            Some(json!({ "count": 1, "expires_in_days": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. 拒绝创建 Mock 协议账号与 SSRF 代理；不同租户可创建同名账号与同名卡密分组
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/accounts",
+            Some(&admin_cookie),
+            Some(json!({ "name": "bad-mock", "protocol_kind": "mock", "auto_start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    for ssrf_proxy in [
+        "http://169.254.169.254:80",
+        "http://127.0.0.1:8080",
+        "http://xianyu-sidecar:9100",
+    ] {
+        let (st, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/accounts",
+                Some(&alice_cookie),
+                Some(json!({ "name": "ssrf-test", "proxy_url": ssrf_proxy, "auto_start": false })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "must reject proxy {ssrf_proxy}");
+    }
+
+    let (st, admin_acc, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/accounts",
+            Some(&admin_cookie),
+            Some(json!({ "name": "shared-shop-name", "protocol_kind": "web", "auto_start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_acc_id = admin_acc["id"].as_i64().unwrap();
+
+    // PATCH 账号名不能为空字符串
+    let (st, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{admin_acc_id}"),
+            Some(&admin_cookie),
+            Some(json!({ "name": "   " })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Alice 看不到也改不了管理员的账号，但可以使用同名账号（多租户唯一性隔离）
+    let (st, alice_list, _) = h
+        .call(Method::GET, "/api/v1/accounts", Some(&alice_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(alice_list.as_array().unwrap().len(), 0);
+
+    let (st, alice_acc, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/accounts",
+            Some(&alice_cookie),
+            Some(json!({ "name": "shared-shop-name", "protocol_kind": "web", "auto_start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_acc_id = alice_acc["id"].as_i64().unwrap();
+
+    // SSRF 防护：禁止外部 API 绑定指向云元数据/内网
+    let (st, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/bindings",
+            Some(&alice_cookie),
+            Some(json!({
+                "account_id": alice_acc_id,
+                "item_id": "item-ssrf",
+                "source_type": "external_api",
+                "external_api_url": "http://169.254.169.254/opc/v2/instance/"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 规则更新时单独改 match_type=regex 也要校验非法正则
+    let (st, rule, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/rules",
+            Some(&alice_cookie),
+            Some(json!({
+                "account_id": alice_acc_id,
+                "layer": "keyword",
+                "match_type": "contains",
+                "pattern": "[unclosed",
+                "reply_content": "ok"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rule_id = rule["id"].as_i64().unwrap();
+    let (st, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/rules/{rule_id}"),
+            Some(&alice_cookie),
+            Some(json!({ "match_type": "regex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 不同租户创建同名卡密分组，导入未发卡密后仍可正常删除分组
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/card-groups",
+            Some(&admin_cookie),
+            Some(json!({ "name": "vip-pool" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, alice_grp, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/card-groups",
+            Some(&alice_cookie),
+            Some(json!({ "name": "vip-pool" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_gid = alice_grp["id"].as_i64().unwrap();
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-groups/{alice_gid}/import"),
+            Some(&alice_cookie),
+            Some(json!({ "lines": ["KEY-UNUSED-1"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/card-groups/{alice_gid}"),
+            Some(&alice_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 验证单商品自动发货局部开关 PATCH 与账号自动好评 / 自动求小红花配置读写及跨租户隔离
+    let (st, updated_acc, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{admin_acc_id}"),
+            Some(&admin_cookie),
+            Some(json!({
+                "auto_rate_enabled": true,
+                "auto_rate_delay_secs": 10,
+                "auto_rate_content": "感谢好评，欢迎下次再来！",
+                "auto_red_flower_enabled": true,
+                "auto_red_flower_delay_secs": 5,
+                "auto_red_flower_trigger": "after_delivery"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_acc["auto_rate_enabled"], true);
+    assert_eq!(updated_acc["auto_rate_delay_secs"], 10);
+    assert_eq!(updated_acc["auto_rate_content"], "感谢好评，欢迎下次再来！");
+    assert_eq!(updated_acc["auto_red_flower_enabled"], true);
+    assert_eq!(updated_acc["auto_red_flower_trigger"], "after_delivery");
+
+    let (st, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("/api/v1/accounts/{admin_acc_id}/items/1110082267102"),
+            Some(&admin_cookie),
+            Some(json!({
+                "title": "小红书运营课程",
+                "knowledge": "自动发货课程",
+                "auto_delivery_enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, patched_item, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{admin_acc_id}/items/1110082267102"),
+            Some(&admin_cookie),
+            Some(json!({ "auto_delivery_enabled": false, "ai_enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_item["auto_delivery_enabled"], false);
+    assert_eq!(patched_item["ai_enabled"], true);
+    assert_eq!(patched_item["title"], "小红书运营课程");
+    assert_eq!(patched_item["knowledge"], "自动发货课程");
+
+    // 显式传 ai_enabled: null 应成功重置为继承账号设置（NULL），且保留其他字段
+    let (st, reset_ai_item, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{admin_acc_id}/items/1110082267102"),
+            Some(&admin_cookie),
+            Some(json!({ "ai_enabled": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(reset_ai_item["ai_enabled"].is_null());
+    assert_eq!(reset_ai_item["auto_delivery_enabled"], false);
+
+    let (st, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{admin_acc_id}/items/1110082267102"),
+            Some(&alice_cookie),
+            Some(json!({ "auto_delivery_enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, actions_list, _) = h
+        .call(Method::GET, "/api/v1/post-actions", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(actions_list.is_array());
+
+    // 6b. 卡密重复导入、眼睛明文查看、作废与删除/批量清理及跨租户隔离
+    let (st, grp, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/card-groups",
+            Some(&admin_cookie),
+            Some(json!({ "name": "重复测试池", "low_stock_threshold": 3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let gid = grp["id"].as_i64().unwrap();
+
+    // 默认去重模式：导入 2 行相同卡密仅新增 1 条
+    let (st, imp_dedup, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-groups/{gid}/import"),
+            Some(&admin_cookie),
+            Some(json!({ "text": "DUP-KEY-001\nDUP-KEY-001" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imp_dedup["imported"], 1);
+    assert_eq!(imp_dedup["duplicates"], 1);
+
+    // 开启重复开关：指定重复 5 次，再写入 5 条相同卡密（总计 6 条）
+    let (st, imp_rep, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-groups/{gid}/import"),
+            Some(&admin_cookie),
+            Some(json!({
+                "text": "DUP-KEY-001",
+                "allow_duplicate": true,
+                "repeat_count": 5
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imp_rep["imported"], 5);
+
+    // 默认列表不返回 secret_plain；传 reveal=true 返回完整明文
+    let (st, masked_list, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/card-groups/{gid}/keys"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let keys_arr = masked_list.as_array().unwrap();
+    assert_eq!(keys_arr.len(), 6);
+    assert!(keys_arr[0].get("secret_plain").is_none());
+    let first_key_id = keys_arr[0]["id"].as_i64().unwrap();
+    let second_key_id = keys_arr[1]["id"].as_i64().unwrap();
+
+    let (st, revealed_list, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/card-groups/{gid}/keys?reveal=true"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(revealed_list[0]["secret_plain"], "DUP-KEY-001");
+
+    // 单条眼睛查看 + 跨租户 403
+    let (st, single_rev, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/card-keys/{first_key_id}/reveal"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(single_rev["secret"], "DUP-KEY-001");
+
+    let (st, _, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/card-keys/{first_key_id}/reveal"),
+            Some(&alice_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 可用状态卡密禁止直接删除（400）；作废后可单条删除；批量清理可清除剩余已作废
+    let (st, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/card-keys/{first_key_id}"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-keys/{first_key_id}/void"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-keys/{second_key_id}/void"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 跨租户删除拒绝
+    let (st, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/card-keys/{first_key_id}"),
+            Some(&alice_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, del_res, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/card-keys/{first_key_id}"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_res["deleted"], true);
+
+    let (st, clean_res, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/card-groups/{gid}/keys/cleanup"),
+            Some(&admin_cookie),
+            Some(json!({ "statuses": ["delivered", "voided"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clean_res["deleted"], 1);
+
+    let (st, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/accounts/{admin_acc_id}"),
+            Some(&alice_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 7. 管理员禁用 Alice 后，Alice 现有会话立即失效（401）
+    let (st, users_list, _) = h
+        .call(Method::GET, "/api/v1/admin/users", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_id = users_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{alice_id}"),
+            Some(&admin_cookie),
+            Some(json!({ "status": "disabled" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = h
+        .call(Method::GET, "/api/v1/auth/me", Some(&alice_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn desktop_local_mode_remote_invite_register_login_and_local_data_isolation() {
+    // 1. 启动真实的中心 VPS 认证服务端（监听本机随机端口）
+    let central = ApiHarness::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_addr = listener.local_addr().unwrap();
+    let central_app = central.app.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, central_app).await;
+    });
+    let central_url = format!("http://{central_addr}");
+
+    // 2. 构建完全独立的桌面本地版实例（独立 SQLite + 本地主密钥，仅认证连中心服务器）
+    let desktop_dir = TempDir::new().unwrap();
+    let paths = DesktopPaths::resolve(Some(desktop_dir.path().to_str().unwrap()));
+    paths.ensure_dirs().unwrap();
+    let local_crypto = paths.load_or_create_crypto().unwrap();
+    let local_pool = DbPool::connect(&DatabaseConfig::sqlite_file(&paths.db_path))
+        .await
+        .unwrap();
+    let local_notifier = NotifierHub::new(
+        vec![Arc::new(RecordingChannel::new())],
+        NotifierHubConfig {
+            dedup_window_ms: 0,
+            timeout_ms: 2_000,
+        },
+    )
+    .with_db(local_pool.clone());
+    let local_delivery = DeliveryEngine::new(
+        DeliveryRepo::new(local_pool.clone(), local_crypto.clone()),
+        DeliveryEngineConfig::default(),
+    )
+    .with_alert_sink(Arc::new(local_notifier.clone()));
+    let local_responder = ResponderEngine::new(
+        ResponderRepo::new(local_pool.clone()),
+        ResponderConfig::default(),
+    )
+    .with_delivery(local_delivery.clone());
+    let local_supervisor = AccountSupervisor::new(
+        SupervisorConfig::default(),
+        Arc::new(WebProtocolFactory::goofish(WebClientConfig::default())),
+        AccountRepo::new(local_pool.clone(), local_crypto.clone()),
+        local_delivery.clone(),
+        local_responder.clone(),
+        local_notifier.clone(),
+    );
+    let local_reconciler = DeliveryReconciler::new(
+        local_delivery.clone(),
+        Arc::new(local_supervisor.clone()),
+        ReconcilerConfig::default(),
+    );
+    let auth_client = Arc::new(RemoteAuthClient::new(&central_url).unwrap());
+    let dynamic_refresher = Arc::new(DynamicSessionRefresher::new(
+        Arc::new(ManualCookieRefresher),
+        false,
+    ));
+    let env_mgr = Arc::new(
+        DesktopEnvManager::new(
+            paths,
+            auth_client.clone(),
+            19199,
+            dynamic_refresher.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap(),
+    );
+    let desktop_state = AppState::new_with_dynamic_refresher(
+        local_pool,
+        local_crypto,
+        local_delivery,
+        local_responder,
+        local_notifier,
+        local_supervisor,
+        local_reconciler,
+        dynamic_refresher,
+        None,
+        false,
+        24,
+    )
+    .with_desktop(auth_client, Some(env_mgr));
+    let desktop = ApiHarness {
+        _dir: desktop_dir,
+        app: api::build_router(desktop_state, &ServerConfig::default()),
+    };
+
+    // 3. 新电脑首次打开：/api/v1/auth/mode 返回桌面模式且默认展示「邀请码注册」页
+    let (st, mode_res, _) = desktop
+        .call(Method::GET, "/api/v1/auth/mode", None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mode_res["desktop_mode"], true);
+    assert_eq!(mode_res["has_local_users"], false);
+    assert_eq!(mode_res["default_auth_tab"], "register");
+    assert_eq!(mode_res["require_login_after_register"], true);
+
+    // 4. 无效邀请码注册被中心服务器拒绝
+    let (st, _, _) = desktop
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "winuser1",
+                "password": "WinUserPass#2026",
+                "invite_code": "XY-FAKE-0000-0000"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. 中心服务器管理员签发邀请码 -> 本地客户端使用邀请码注册（注册后要求重新登录，不签发 Cookie）
+    let (st, _, admin_cookie) = central
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "username": "admin", "password": "AdminPass#2026" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie.unwrap();
+
+    let (st, inv_res, _) = central
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&admin_cookie),
+            Some(json!({ "count": 1, "max_uses": 1, "note": "windows-exe-user" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let invite_code = inv_res["invites"][0]["code"].as_str().unwrap().to_owned();
+
+    let (st, reg_res, reg_cookie) = desktop
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "winuser1",
+                "display_name": "桌面卖家",
+                "password": "WinUserPass#2026",
+                "invite_code": invite_code
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reg_res["registered"], true);
+    assert_eq!(reg_res["require_login"], true);
+    assert!(reg_cookie.is_none(), "desktop register must require explicit login afterwards");
+
+    // 6. 注册完成后使用账号密码登录，进入本地控制台
+    let (st, login_res, desktop_cookie) = desktop
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "username": "winuser1",
+                "password": "WinUserPass#2026"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(login_res["desktop_mode"], true);
+    let desktop_cookie = desktop_cookie.expect("desktop login must issue local session cookie");
+
+    let (st, me_res, _) = desktop
+        .call(Method::GET, "/api/v1/auth/me", Some(&desktop_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_res["desktop_mode"], true);
+    assert_eq!(me_res["user"]["username"], "winuser1");
+    assert_eq!(me_res["user"]["role"], "user");
+
+    // 7. 业务数据 100% 仅保存在本机 SQLite，中心服务器中完全不可见
+    let (st, grp_res, _) = desktop
+        .call(
+            Method::POST,
+            "/api/v1/card-groups",
+            Some(&desktop_cookie),
+            Some(json!({ "name": "本机专属卡密池", "low_stock_threshold": 5 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(grp_res["name"], "本机专属卡密池");
+
+    let (st, vps_groups, _) = central
+        .call(Method::GET, "/api/v1/card-groups", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vps_groups.as_array().unwrap().len(), 0);
+
+    // 8. 桌面环境自检接口正常返回，且禁用本地管理员菜单与跨站/非回环 Host 访问
+    let (st, env_res, _) = desktop
+        .call(Method::GET, "/api/v1/desktop/env", Some(&desktop_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(env_res["env"]["desktop_mode"], true);
+    assert_eq!(env_res["env"]["all_required_ready"], true);
+
+    let (st, _, _) = desktop
+        .call(Method::GET, "/api/v1/admin/users", Some(&desktop_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let bad_host_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/mode")
+        .header("host", "evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let bad_host_resp = desktop.app.clone().oneshot(bad_host_req).await.unwrap();
+    assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN);
+
+    let bad_origin_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/desktop/env/install")
+        .header("host", "127.0.0.1:18080")
+        .header("origin", "https://evil.example.com")
+        .header(COOKIE, &desktop_cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "target": "all" }).to_string()))
+        .unwrap();
+    let bad_origin_resp = desktop.app.clone().oneshot(bad_origin_req).await.unwrap();
+    assert_eq!(bad_origin_resp.status(), StatusCode::FORBIDDEN);
+
+    // 校验跨站简易表单 POST 与畸形 Host 头同样被 403 拦截
+    let bad_form_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/desktop/shutdown")
+        .header("host", "127.0.0.1:18080")
+        .header(COOKIE, &desktop_cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("x=1"))
+        .unwrap();
+    let bad_form_resp = desktop.app.clone().oneshot(bad_form_req).await.unwrap();
+    assert_eq!(bad_form_resp.status(), StatusCode::FORBIDDEN);
+
+    let malformed_host_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/mode")
+        .header("host", "[::1]evil.com")
+        .body(Body::empty())
+        .unwrap();
+    let malformed_host_resp = desktop.app.clone().oneshot(malformed_host_req).await.unwrap();
+    assert_eq!(malformed_host_resp.status(), StatusCode::FORBIDDEN);
+
+    // 9. 中心服务器管理员禁用该用户后，本机桌面端即时失效（401）
+    let (st, users_list, _) = central
+        .call(Method::GET, "/api/v1/admin/users", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let remote_uid = users_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "winuser1")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, _, _) = central
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{remote_uid}"),
+            Some(&admin_cookie),
+            Some(json!({ "status": "disabled" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = desktop
+        .call(Method::GET, "/api/v1/auth/me", Some(&desktop_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    server_task.abort();
 }

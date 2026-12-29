@@ -23,6 +23,8 @@ pub struct DeliveryEngineConfig {
     pub low_stock_alert_cooldown_ms: i64,
     /// 外部取卡默认超时（毫秒）。
     pub external_default_timeout_ms: u64,
+    /// 是否允许外部取卡访问内网/回环地址（生产环境严格为 false，仅单元测试允许开启）。
+    pub allow_private_external_api: bool,
     /// 默认发货确认提示语（商品未自定义时使用）。
     pub default_confirmation_prompt: String,
 }
@@ -41,6 +43,7 @@ impl Default for DeliveryEngineConfig {
             },
             low_stock_alert_cooldown_ms: 30 * 60 * 1_000,
             external_default_timeout_ms: 8_000,
+            allow_private_external_api: false,
             default_confirmation_prompt: "您好！虚拟商品一经发出不支持退换，请回复【确认收货】系统将自动为您发送卡密。".to_owned(),
         }
     }
@@ -94,6 +97,9 @@ pub struct DeliveryRecord {
     pub message_sent_at: Option<TimestampMs>,
     pub shipment_confirmed_at: Option<TimestampMs>,
     pub completed_at: Option<TimestampMs>,
+    pub buyer_rated_at: Option<TimestampMs>,
+    pub seller_rated_at: Option<TimestampMs>,
+    pub red_flower_sent_at: Option<TimestampMs>,
     pub lock_owner: Option<String>,
     pub lock_expires_at: Option<TimestampMs>,
     pub version: i64,
@@ -289,11 +295,33 @@ impl DeliveryAlertSink for RecordingAlertSink {
     }
 }
 
-/// 补偿任务查询在线账号协议实例的抽象（Phase 3 由 `supervisor` 实现）。
+/// 补偿任务查询在线账号协议实例与上报事件/风控熔断的抽象（Phase 3 由 `supervisor` 实现）。
 #[async_trait]
 pub trait AccountProtocolResolver: Send + Sync + 'static {
     /// 返回当前在线的 `(AccountId, Protocol)` 列表。
     async fn active_accounts(&self) -> Vec<(AccountId, Arc<dyn XianyuProtocol>)>;
+    /// 返回已开启自动好评的在线账号 `(AccountId, Protocol, delay_secs, content)`。
+    async fn auto_rate_accounts(&self) -> Vec<(AccountId, Arc<dyn XianyuProtocol>, i64, String)> {
+        Vec::new()
+    }
     /// 按账号查找协议实例。
     async fn get_protocol(&self, account_id: AccountId) -> Option<Arc<dyn XianyuProtocol>>;
+    /// 补偿任务完成一笔漏单/卡单发货时通知监管中心广播实时事件（默认空实现）。
+    async fn notify_delivery_completed(
+        &self,
+        _account_id: AccountId,
+        _order_id: &str,
+        _key_count: usize,
+    ) {
+    }
+    /// 补偿任务完成一笔自动好评时通知监管中心广播实时事件。
+    async fn notify_auto_rated(&self, _account_id: AccountId, _order_id: &str) {}
+    /// 补偿任务在轮询或补发期间捕获会话级致命错误（Cookie 过期 / 滑块 / 人脸风控）时通知监管中心触发熔断。
+    async fn notify_fatal_error(
+        &self,
+        _account_id: AccountId,
+        _kind: xh_domain::account::RiskKind,
+        _detail: String,
+    ) {
+    }
 }

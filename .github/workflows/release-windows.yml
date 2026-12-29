@@ -1,0 +1,91 @@
+name: Release Windows Desktop EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $v = "${{ inputs.version }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.1.0" }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build Windows Release binaries
+        env:
+          # 静态链接 MSVC CRT，确保干净 Windows 10/11 电脑无需额外安装 VCRUNTIME140.dll
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --bin xianyu-hub --bin xianyu-hub-desktop
+
+      - name: Package NSIS Installer
+        shell: pwsh
+        run: |
+          $distDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          Copy-Item target\release\xianyu-hub.exe (Join-Path $distDir "xianyu-hub.exe")
+          Copy-Item target\release\xianyu-hub-desktop.exe (Join-Path $distDir "xianyu-hub-desktop.exe")
+          $ver = "${{ steps.ver.outputs.version }}"
+          $outExe = Join-Path $distDir "XianyuHub-Setup-v$ver.exe"
+          makensis /V3 `
+            "/DAPP_VERSION=$ver" `
+            "/DDIST_BIN_DIR=$distDir" `
+            "/DOUT_FILE=$outExe" `
+            desktop\installer.nsi
+          Get-FileHash `
+            $outExe, `
+            (Join-Path $distDir "xianyu-hub.exe"), `
+            (Join-Path $distDir "xianyu-hub-desktop.exe") `
+            -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
+            Out-File -Encoding ascii (Join-Path $distDir "SHA256SUMS.txt")
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xianyu-hub-windows-v${{ steps.ver.outputs.version }}
+          path: |
+            dist/XianyuHub-Setup-v*.exe
+            dist/xianyu-hub.exe
+            dist/xianyu-hub-desktop.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Xianyu Hub v${{ steps.ver.outputs.version }}（Windows 本地安装版）"
+          generate_release_notes: true
+          files: |
+            dist/XianyuHub-Setup-v*.exe
+            dist/SHA256SUMS.txt

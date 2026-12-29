@@ -1,11 +1,15 @@
 /target
 /data
+/dist
+*.exe
 *.db
 *.db-wal
 *.db-shm
+master.key
+desktop.port
 .env
 config.toml
 __pycache__/
 *.py[cod]
 .venv/
-
+sidecar-venv/

@@ -55,8 +55,7 @@ impl DbPool {
             ensure_sqlite_parent_dir(&cfg.url)?;
         }
 
-        let options = SqliteConnectOptions::from_str(&cfg.url)
-            .map_err(|e| StorageError::Config(format!("invalid sqlite url: {e}")))?
+        let options = build_sqlite_options(&cfg.url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -158,6 +157,27 @@ impl DbPool {
     }
 }
 
+fn build_sqlite_options(url: &str) -> Result<SqliteConnectOptions, StorageError> {
+    let trimmed = url.trim();
+    if trimmed == "sqlite::memory:"
+        || trimmed == "sqlite://:memory:"
+        || trimmed.contains('?')
+    {
+        return SqliteConnectOptions::from_str(trimmed)
+            .map_err(|e| StorageError::Config(format!("invalid sqlite url: {e}")));
+    }
+    if let Some(path_part) = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+    {
+        if !path_part.is_empty() && path_part != ":memory:" {
+            return Ok(SqliteConnectOptions::new().filename(path_part));
+        }
+    }
+    SqliteConnectOptions::from_str(trimmed)
+        .map_err(|e| StorageError::Config(format!("invalid sqlite url: {e}")))
+}
+
 fn ensure_sqlite_parent_dir(url: &str) -> Result<(), StorageError> {
     let without_scheme = url
         .strip_prefix("sqlite://")
@@ -225,10 +245,15 @@ mod tests {
             "delivery_attempts",
             "delivery_bindings",
             "delivery_records",
+            "invite_codes",
+            "invite_redemptions",
             "items",
             "knowledge_snippets",
+            "order_post_actions",
             "reply_rules",
             "system_settings",
+            "user_sessions",
+            "users",
         ];
         assert_eq!(tables, expected);
 
@@ -290,7 +315,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 重复导入同一卡密应命中 UNIQUE(group_id, secret_hash)
+        // 迁移 0005 后允许同一卡密池写入重复 secret_hash（支持重复导入开关；普通模式在应用层去重）
         let dup_card = sqlx::query(
             "INSERT INTO card_keys (group_id, secret_enc, secret_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
         )
@@ -301,8 +326,8 @@ mod tests {
         .bind(ts)
         .execute(sqlite)
         .await
-        .unwrap_err();
-        assert!(StorageError::Sqlx(dup_card).is_unique_violation());
+        .unwrap();
+        assert_eq!(dup_card.rows_affected(), 1);
 
         // 发货流水 order_id 唯一约束
         sqlx::query(
@@ -411,5 +436,16 @@ mod tests {
             .await
             .unwrap();
         pool.health_check().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_path_with_spaces_and_unicode_works() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("用户 数据/Xianyu Hub/xianyu-hub.db");
+        let pool = DbPool::connect(&DatabaseConfig::sqlite_file(&db_path))
+            .await
+            .unwrap();
+        pool.health_check().await.unwrap();
+        pool.close().await;
     }
 }

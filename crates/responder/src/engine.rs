@@ -8,6 +8,8 @@
 //! 5. AI 智能客服（OpenAI 兼容 LLM + 轻量 RAG + 单会话最大轮次限制）；
 //! 6. 默认兜底回复（带同一会话冷却时间防刷屏）。
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use xh_delivery::DeliveryEngine;
 use xh_domain::ids::AccountId;
 use xh_domain::reply::{ReplyLayer, ReplySource};
 use xh_domain::time::{Clock, SystemClock};
+use xh_protocol::MessageContent;
 
 use crate::error::ResponderError;
 use crate::llm::{
@@ -35,6 +38,9 @@ pub struct ResponderEngine {
     llm: Option<Arc<dyn LlmProvider>>,
     matcher: Arc<RuleMatcher>,
     dedup_cache: Cache<(i64, String), ()>,
+    bot_msg_id_cache: Cache<(i64, String), ()>,
+    bot_text_cache: Cache<(i64, String, u64), ()>,
+    bot_image_cache: Cache<(i64, String), ()>,
     clock: Arc<dyn Clock>,
     cfg: ResponderConfig,
 }
@@ -59,6 +65,18 @@ impl ResponderEngine {
             .max_capacity(cap)
             .time_to_live(Duration::from_secs(600))
             .build();
+        let bot_msg_id_cache = Cache::builder()
+            .max_capacity(cap)
+            .time_to_live(Duration::from_secs(180))
+            .build();
+        let bot_text_cache = Cache::builder()
+            .max_capacity(cap)
+            .time_to_live(Duration::from_secs(180))
+            .build();
+        let bot_image_cache = Cache::builder()
+            .max_capacity(cap)
+            .time_to_live(Duration::from_secs(20))
+            .build();
         let llm: Option<Arc<dyn LlmProvider>> = if cfg.llm.enabled {
             match OpenAiCompatibleClient::new(&cfg.llm) {
                 Ok(c) => Some(Arc::new(c)),
@@ -76,6 +94,9 @@ impl ResponderEngine {
             llm,
             matcher: Arc::new(RuleMatcher::new()),
             dedup_cache,
+            bot_msg_id_cache,
+            bot_text_cache,
+            bot_image_cache,
             clock: Arc::new(SystemClock),
             cfg,
         }
@@ -98,6 +119,47 @@ impl ResponderEngine {
 
     pub fn repo(&self) -> &ResponderRepo {
         &self.repo
+    }
+
+    /// 登记机器人刚发出的出站消息指纹：防止 WS 回显本机发卡/自动回复消息时
+    /// 误触发「人工接管冷却」或将明文卡密写入 `chat_messages`。
+    pub async fn register_bot_outbound(
+        &self,
+        account_id: AccountId,
+        session_id: &str,
+        message_id: Option<&str>,
+        text: &str,
+    ) {
+        if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bot_msg_id_cache
+                .insert((account_id.0, mid.to_owned()), ())
+                .await;
+        }
+        let norm = text.trim();
+        if !norm.is_empty() {
+            self.bot_text_cache
+                .insert((account_id.0, session_id.to_owned(), hash_text(norm)), ())
+                .await;
+        }
+    }
+
+    /// 登记机器人刚发出的出站图片指纹：防止图片附件 WS 回显误触发人工接管冷却。
+    pub async fn register_bot_outbound_image(
+        &self,
+        account_id: AccountId,
+        session_id: &str,
+        message_id: Option<&str>,
+    ) {
+        if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bot_msg_id_cache
+                .insert((account_id.0, mid.to_owned()), ())
+                .await;
+        }
+        if !session_id.trim().is_empty() {
+            self.bot_image_cache
+                .insert((account_id.0, session_id.to_owned()), ())
+                .await;
+        }
     }
 
     /// 供后台/Actor 主动发人工消息时触发人工接管冷却。
@@ -144,7 +206,36 @@ impl ResponderEngine {
         let msg = &ctx.message;
         let cache_key = (acc_id, msg.message_id.as_str().to_owned());
 
-        // 0. WS 消息双层去重（Moka 内存短时缓存 + DB UNIQUE(account_id, message_id)）
+        // 0. 拦截本机发出的自动发货/自动回复在 WS 上的自回显，避免泄露明文卡密入库或误触发人工接管冷却
+        if msg.is_self {
+            let matched_id = self.bot_msg_id_cache.contains_key(&cache_key);
+            let matched_text = msg
+                .content
+                .as_text()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_some_and(|t| {
+                    self.bot_text_cache
+                        .contains_key(&(acc_id, msg.session_id.as_str().to_owned(), hash_text(t)))
+                });
+            let matched_image = matches!(msg.content, MessageContent::Image { .. })
+                && self
+                    .bot_image_cache
+                    .contains_key(&(acc_id, msg.session_id.as_str().to_owned()));
+            if matched_id || matched_text || matched_image {
+                debug!(
+                    account_id = acc_id,
+                    session_id = %msg.session_id,
+                    message_id = %msg.message_id,
+                    "suppressed bot outbound self-echo on websocket"
+                );
+                return Ok(ReplyDecision::Suppressed {
+                    reason: SuppressReason::DuplicateMessage,
+                });
+            }
+        }
+
+        // 0.1 WS 消息双层去重（Moka 内存短时缓存 + DB UNIQUE(account_id, message_id)）
         if self.dedup_cache.contains_key(&cache_key) {
             return Ok(ReplyDecision::Suppressed {
                 reason: SuppressReason::DuplicateMessage,
@@ -342,6 +433,11 @@ impl ResponderEngine {
             }
         }
 
+        // 系统通知卡片（如 [我已拍下，待付款]）不触发 AI 客服或默认兜底回复，避免尴尬抢答
+        if matches!(msg.content, MessageContent::System(_)) {
+            return Ok(ReplyDecision::NoReply);
+        }
+
         // =====================================================================
         // Layer 5: AI 智能客服（OpenAI 兼容 LLM + 轻量 RAG + 轮次上限）
         // =====================================================================
@@ -444,4 +540,10 @@ impl ResponderEngine {
 
         Ok(ReplyDecision::NoReply)
     }
+}
+
+fn hash_text(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }

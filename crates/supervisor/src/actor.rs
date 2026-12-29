@@ -24,13 +24,14 @@ use tracing::{debug, info, warn};
 use xh_delivery::{DeliveryEngine, DeliveryOutcome};
 use xh_domain::account::{AccountStatus, RiskKind};
 use xh_domain::alert::{AlertCategory, AlertLevel};
-use xh_domain::ids::{ItemId, OrderId};
+use xh_domain::ids::{AccountId, ItemId, OrderId};
 use xh_domain::reply::ReplySource;
 use xh_domain::secret::SecretString;
 use xh_domain::time::Clock;
 use xh_notifier::NotifierHub;
 use xh_protocol::{
-    ChatTarget, EventStream, OrderDetail, ProtocolError, ProtocolEvent, ProtocolFactory,
+    ChatTarget, EventStream, OrderDetail, OrderPaidEvent, PendingRateOrder, PendingShipmentSummary,
+    ProtocolError, ProtocolEvent, ProtocolFactory, RemoteItemDetail, RemoteItemListPage,
     SendReceipt, XianyuProtocol,
 };
 use xh_responder::{IncomingChatContext, ReplyDecision, ResponderEngine};
@@ -52,17 +53,27 @@ pub fn build_rate_limiter(per_min: u32) -> Arc<AccountLimiter> {
     Arc::new(RateLimiter::direct(quota))
 }
 
-/// 为单账号协议实例包裹独立 `governor` 令牌桶，对出站发消息/擦亮操作自动限流。
+/// 为单账号协议实例包裹独立 `governor` 令牌桶，对出站发消息/擦亮操作自动限流，
+/// 并在发消息前后登记机器人出站指纹以防止 WS 回显误触发人工接管冷却或明文卡密入库。
 pub struct RateLimitedProtocol {
+    account_id: AccountId,
     inner: RwLock<Arc<dyn XianyuProtocol>>,
     limiter: RwLock<Arc<AccountLimiter>>,
+    responder: ResponderEngine,
 }
 
 impl RateLimitedProtocol {
-    pub fn new(inner: Arc<dyn XianyuProtocol>, rate_limit_per_min: u32) -> Self {
+    pub fn new(
+        account_id: AccountId,
+        inner: Arc<dyn XianyuProtocol>,
+        rate_limit_per_min: u32,
+        responder: ResponderEngine,
+    ) -> Self {
         Self {
+            account_id,
             inner: RwLock::new(inner),
             limiter: RwLock::new(build_rate_limiter(rate_limit_per_min)),
+            responder,
         }
     }
 
@@ -108,7 +119,22 @@ impl XianyuProtocol for RateLimitedProtocol {
         text: &str,
     ) -> Result<SendReceipt, ProtocolError> {
         self.wait_permit().await;
-        self.inner().send_text_message(target, text).await
+        // 发送前先登记文本指纹，彻底杜绝 WS 极速回显竞态导致明文卡密落库或误触发人工接管
+        self.responder
+            .register_bot_outbound(self.account_id, target.session_id.as_str(), None, text)
+            .await;
+        let receipt = self.inner().send_text_message(target, text).await?;
+        if let Some(ref mid) = receipt.message_id {
+            self.responder
+                .register_bot_outbound(
+                    self.account_id,
+                    target.session_id.as_str(),
+                    Some(mid.as_str()),
+                    text,
+                )
+                .await;
+        }
+        Ok(receipt)
     }
 
     async fn send_image_message(
@@ -117,7 +143,20 @@ impl XianyuProtocol for RateLimitedProtocol {
         image: &[u8],
     ) -> Result<SendReceipt, ProtocolError> {
         self.wait_permit().await;
-        self.inner().send_image_message(target, image).await
+        self.responder
+            .register_bot_outbound_image(self.account_id, target.session_id.as_str(), None)
+            .await;
+        let receipt = self.inner().send_image_message(target, image).await?;
+        if let Some(ref mid) = receipt.message_id {
+            self.responder
+                .register_bot_outbound_image(
+                    self.account_id,
+                    target.session_id.as_str(),
+                    Some(mid.as_str()),
+                )
+                .await;
+        }
+        Ok(receipt)
     }
 
     async fn fetch_order_detail(&self, order_id: &OrderId) -> Result<OrderDetail, ProtocolError> {
@@ -137,8 +176,51 @@ impl XianyuProtocol for RateLimitedProtocol {
         self.inner().list_pending_shipments().await
     }
 
+    async fn list_pending_shipment_summaries(
+        &self,
+    ) -> Result<Vec<PendingShipmentSummary>, ProtocolError> {
+        self.inner().list_pending_shipment_summaries().await
+    }
+
+    async fn rate_buyer(&self, order_id: &OrderId, content: &str) -> Result<(), ProtocolError> {
+        self.wait_permit().await;
+        self.inner().rate_buyer(order_id, content).await
+    }
+
+    async fn list_pending_rates(&self) -> Result<Vec<PendingRateOrder>, ProtocolError> {
+        self.inner().list_pending_rates().await
+    }
+
+    async fn request_red_flower(&self, order_id: &OrderId) -> Result<(), ProtocolError> {
+        self.wait_permit().await;
+        self.inner().request_red_flower(order_id).await
+    }
+
+    async fn list_remote_items(
+        &self,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteItemListPage, ProtocolError> {
+        self.inner().list_remote_items(page, page_size).await
+    }
+
+    async fn fetch_remote_item_detail(
+        &self,
+        item_id: &ItemId,
+    ) -> Result<RemoteItemDetail, ProtocolError> {
+        self.inner().fetch_remote_item_detail(item_id).await
+    }
+
     async fn update_cookie(&self, cookie: SecretString) -> Result<(), ProtocolError> {
         self.inner().update_cookie(cookie).await
+    }
+
+    fn current_cookie(&self) -> Option<SecretString> {
+        self.inner().current_cookie()
+    }
+
+    async fn keepalive_cookie(&self) -> Result<Option<SecretString>, ProtocolError> {
+        self.inner().keepalive_cookie().await
     }
 }
 
@@ -150,6 +232,8 @@ pub enum AccountCommand {
     Pause { reason: Option<String> },
     /// 热更新配置（Cookie、限流、延迟、开关；若代理变更则重建底层客户端并重连）。
     UpdateConfig(Box<AccountRuntimeConfig>),
+    /// 外部后台组件（如 Reconciler）捕获到该账号会话级致命风控时通知 Actor 立即触发熔断。
+    ReportFatalRisk { kind: RiskKind, detail: String },
     /// 后台主动代发人工消息（同步触发该会话的人工接管冷却）。
     SendManualMessage {
         target: ChatTarget,
@@ -159,6 +243,17 @@ pub enum AccountCommand {
     /// 擦亮指定商品。
     PolishItem {
         item_id: ItemId,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    },
+    /// 对指定订单发送好评。
+    RateOrder {
+        order_id: OrderId,
+        content: String,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    },
+    /// 对指定订单发送「求小红花」。
+    RequestRedFlower {
+        order_id: OrderId,
         reply: oneshot::Sender<Result<(), SupervisorError>>,
     },
     /// 优雅退出：停止消费新事件 -> 等待在途发货完成 -> 断开 WS -> 结束任务。
@@ -246,6 +341,18 @@ impl AccountActor {
             self.set_status(st, None, false, false).await;
         }
 
+        let sync_period = Duration::from_secs(5 * 60);
+        let mut cookie_sync_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + sync_period, sync_period);
+        cookie_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let keepalive_period = Duration::from_secs(3 * 60 * 60);
+        let mut keepalive_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + keepalive_period,
+            keepalive_period,
+        );
+        keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 biased;
@@ -310,6 +417,27 @@ impl AccountActor {
                         }
                     }
                 }
+
+                // 5. 定期检查协议层内存中自动刷新的 Cookie（如 _m_h5_tk）并加密回写数据库
+                _ = cookie_sync_tick.tick() => {
+                    if self.status == AccountStatus::Online {
+                        self.sync_cookie_to_db_if_changed().await;
+                    }
+                }
+
+                // 6. 在线账号长周期静默保活（silentHasLogin.do）并回写最新 Cookie
+                _ = keepalive_tick.tick() => {
+                    if self.status == AccountStatus::Online {
+                        match self.protocol.keepalive_cookie().await {
+                            Ok(_) => self.sync_cookie_to_db_if_changed().await,
+                            Err(e) => debug!(
+                                account_id = %self.config.account_id,
+                                error = %e,
+                                "periodic cookie keepalive check skipped"
+                            ),
+                        }
+                    }
+                }
             }
         }
     }
@@ -335,10 +463,28 @@ impl AccountActor {
                     || self.config.user_agent != next.user_agent;
                 let cookie_changed = self.config.cookie.expose() != next.cookie.expose();
                 let rate_changed = self.config.rate_limit_per_min != next.rate_limit_per_min;
+                let was_enabled = self.config.enabled;
 
                 self.config = *next;
                 if rate_changed {
                     self.protocol.set_rate_limit(self.config.rate_limit_per_min);
+                }
+
+                // 若账号被禁用，立即断开 WS、取消重连并将状态置为 Disabled
+                if !self.config.enabled {
+                    self.reconnect_sleep = None;
+                    self.event_stream = None;
+                    self.protocol.disconnect().await;
+                    if self.status != AccountStatus::Disabled {
+                        self.set_status(
+                            AccountStatus::Disabled,
+                            Some("账号已被禁用".into()),
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                    return;
                 }
 
                 if proxy_or_kind_changed {
@@ -367,9 +513,21 @@ impl AccountActor {
                             error = %e,
                             "failed hot-updating cookie"
                         );
+                    } else if self.event_stream.is_some() {
+                        // Cookie 变更后重建 WS 以换取新 IM accessToken
+                        self.reconnect_sleep = None;
+                        self.protocol.disconnect().await;
+                        self.event_stream = None;
+                        self.connect_now().await;
+                        return;
                     }
                 }
-                self.sync_snapshot();
+                if !was_enabled && self.config.enabled && self.status == AccountStatus::Disabled {
+                    self.set_status(AccountStatus::Paused, None, false, false)
+                        .await;
+                } else {
+                    self.sync_snapshot();
+                }
             }
             AccountCommand::SendManualMessage {
                 target,
@@ -412,6 +570,9 @@ impl AccountActor {
                     }
                 });
             }
+            AccountCommand::ReportFatalRisk { kind, detail } => {
+                self.trip_circuit_breaker(kind, &detail).await;
+            }
             AccountCommand::PolishItem { item_id, reply } => {
                 let proto = self.protocol.clone();
                 let sig_tx = self.sig_tx.clone();
@@ -424,6 +585,88 @@ impl AccountActor {
                                 detail: e.to_string(),
                             });
                         }
+                    }
+                    let _ = reply.send(res.map_err(SupervisorError::Protocol));
+                });
+            }
+            AccountCommand::RateOrder {
+                order_id,
+                content,
+                reply,
+            } => {
+                let proto = self.protocol.clone();
+                let delivery = self.deps.delivery.clone();
+                let acc_id = self.config.account_id;
+                let sig_tx = self.sig_tx.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                tokio::spawn(async move {
+                    let res = proto.rate_buyer(&order_id, &content).await;
+                    match &res {
+                        Ok(()) => {
+                            let now = clock.now_ms();
+                            let _ = delivery
+                                .repo()
+                                .complete_post_action(
+                                    acc_id.0,
+                                    order_id.as_str(),
+                                    "auto_rate",
+                                    Some(&content),
+                                    now,
+                                )
+                                .await;
+                            let _ = events_tx.send(SupervisorEvent::AutoRateCompleted {
+                                account_id: acc_id.0,
+                                order_id: order_id.into_inner(),
+                                timestamp_ms: now,
+                            });
+                        }
+                        Err(e) if e.is_session_fatal() => {
+                            let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                                detail: e.to_string(),
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    let _ = reply.send(res.map_err(SupervisorError::Protocol));
+                });
+            }
+            AccountCommand::RequestRedFlower { order_id, reply } => {
+                let proto = self.protocol.clone();
+                let delivery = self.deps.delivery.clone();
+                let acc_id = self.config.account_id;
+                let sig_tx = self.sig_tx.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                tokio::spawn(async move {
+                    let res = proto.request_red_flower(&order_id).await;
+                    match &res {
+                        Ok(()) => {
+                            let now = clock.now_ms();
+                            let _ = delivery
+                                .repo()
+                                .complete_post_action(
+                                    acc_id.0,
+                                    order_id.as_str(),
+                                    "red_flower",
+                                    Some("manual"),
+                                    now,
+                                )
+                                .await;
+                            let _ = events_tx.send(SupervisorEvent::RedFlowerSent {
+                                account_id: acc_id.0,
+                                order_id: order_id.into_inner(),
+                                timestamp_ms: now,
+                            });
+                        }
+                        Err(e) if e.is_session_fatal() => {
+                            let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                                detail: e.to_string(),
+                            });
+                        }
+                        Err(_) => {}
                     }
                     let _ = reply.send(res.map_err(SupervisorError::Protocol));
                 });
@@ -443,6 +686,7 @@ impl AccountActor {
                 self.reconnect_sleep = None;
                 self.set_status(AccountStatus::Online, None, true, false)
                     .await;
+                self.sync_cookie_to_db_if_changed().await;
                 info!(
                     account_id = %self.config.account_id,
                     name = %self.config.name,
@@ -481,6 +725,29 @@ impl AccountActor {
                 }
             }
             ProtocolEvent::OrderPaid(paid) => {
+                // 先记录会话映射（session_id + buyer_id + item_id），避免后续重试或补偿找不到会话
+                if let Some(ref sid) = paid.session_id {
+                    let responder = self.deps.responder.clone();
+                    let acc_id = self.config.account_id.0;
+                    let sid_str = sid.as_str().to_owned();
+                    let bid_opt = paid.buyer_id.as_ref().map(|b| b.as_str().to_owned());
+                    let iid_opt = paid.item_id.as_ref().map(|i| i.as_str().to_owned());
+                    let now = self.deps.clock.now_ms();
+                    tokio::spawn(async move {
+                        let _ = responder
+                            .repo()
+                            .upsert_conversation(
+                                acc_id,
+                                &sid_str,
+                                bid_opt.as_deref(),
+                                None,
+                                iid_opt.as_deref(),
+                                now,
+                            )
+                            .await;
+                    });
+                }
+
                 if !self.config.auto_delivery_enabled {
                     return;
                 }
@@ -491,6 +758,13 @@ impl AccountActor {
                 let sig_tx = self.sig_tx.clone();
                 let events_tx = self.deps.events_tx.clone();
                 let clock = self.deps.clock.clone();
+                let red_flower_after_delivery = self.config.auto_red_flower_enabled
+                    && self.config.auto_red_flower_trigger == "after_delivery";
+                let red_flower_delay = Duration::from_secs(
+                    self.config.auto_red_flower_delay_secs.max(0) as u64,
+                );
+                let cancel = self.reply_cancel.clone();
+                let snapshot = self.snapshot.clone();
 
                 // 发货任务受 delivery_tracker 追踪，优雅停机必须等待其全部落库完成
                 self.delivery_tracker.spawn(async move {
@@ -502,12 +776,28 @@ impl AccountActor {
                             order_id,
                             key_count,
                         }) => {
+                            let oid_str = order_id.as_str().to_owned();
                             let _ = events_tx.send(SupervisorEvent::DeliveryCompleted {
                                 account_id: acc_id.0,
-                                order_id: order_id.into_inner(),
+                                order_id: oid_str.clone(),
                                 key_count,
                                 timestamp_ms: clock.now_ms(),
                             });
+                            if red_flower_after_delivery {
+                                spawn_red_flower_task(
+                                    acc_id,
+                                    OrderId::new(oid_str),
+                                    red_flower_delay,
+                                    "after_delivery",
+                                    delivery,
+                                    proto,
+                                    sig_tx,
+                                    events_tx,
+                                    clock,
+                                    cancel,
+                                    snapshot,
+                                );
+                            }
                         }
                         Ok(_) => {}
                         Err(e) if e.is_session_fatal() => {
@@ -528,14 +818,407 @@ impl AccountActor {
                     }
                 });
             }
+            ProtocolEvent::OrderPaymentHint(hint) => {
+                // WS 付款卡片未携带 orderId：先落库会话映射，再立即拉取待发货列表触发秒级自动发货
+                let responder = self.deps.responder.clone();
+                let delivery = self.deps.delivery.clone();
+                let proto: Arc<dyn XianyuProtocol> = self.protocol.clone();
+                let acc_id = self.config.account_id;
+                let auto_delivery = self.config.auto_delivery_enabled;
+                let delivery_delay = self.config.delivery_delay.sample();
+                let sig_tx = self.sig_tx.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                let red_flower_after_delivery = self.config.auto_red_flower_enabled
+                    && self.config.auto_red_flower_trigger == "after_delivery";
+                let red_flower_delay = Duration::from_secs(
+                    self.config.auto_red_flower_delay_secs.max(0) as u64,
+                );
+                let cancel = self.reply_cancel.clone();
+                let snapshot = self.snapshot.clone();
+
+                self.delivery_tracker.spawn(async move {
+                    if let Some(ref sid) = hint.session_id {
+                        let _ = responder
+                            .repo()
+                            .upsert_conversation(
+                                acc_id.0,
+                                sid.as_str(),
+                                hint.buyer_id.as_ref().map(|b| b.as_str()),
+                                None,
+                                hint.item_id.as_ref().map(|i| i.as_str()),
+                                clock.now_ms(),
+                            )
+                            .await;
+                    }
+                    if !auto_delivery {
+                        return;
+                    }
+                    // 稍候 1.2s 等待平台订单状态落库一致
+                    let wait = delivery_delay.max(Duration::from_millis(1_200));
+                    tokio::time::sleep(wait).await;
+
+                    let summaries = match proto.list_pending_shipment_summaries().await {
+                        Ok(list) => list,
+                        Err(e) => {
+                            if e.is_session_fatal() {
+                                let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                    kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                                    detail: e.to_string(),
+                                });
+                            } else {
+                                warn!(account_id = %acc_id, error = %e, "payment-hint pending order poll failed");
+                            }
+                            return;
+                        }
+                    };
+
+                    for summary in summaries {
+                        // 若已存在流水记录则跳过
+                        if delivery
+                            .repo()
+                            .get_record_by_order(summary.order_id.as_str())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        let matched_session = if summary.buyer_id.is_none()
+                            || hint.buyer_id.is_none()
+                            || summary.buyer_id == hint.buyer_id
+                        {
+                            hint.session_id.clone()
+                        } else {
+                            None
+                        };
+                        let paid = OrderPaidEvent {
+                            order_id: summary.order_id.clone(),
+                            buyer_id: summary.buyer_id.or_else(|| hint.buyer_id.clone()),
+                            session_id: matched_session,
+                            item_id: summary.item_id.or_else(|| hint.item_id.clone()),
+                            paid_at_ms: Some(hint.detected_at_ms),
+                        };
+                        match delivery.handle_order_paid(acc_id, proto.as_ref(), &paid).await {
+                            Ok(DeliveryOutcome::Completed {
+                                order_id,
+                                key_count,
+                            }) => {
+                                let oid_str = order_id.as_str().to_owned();
+                                let _ = events_tx.send(SupervisorEvent::DeliveryCompleted {
+                                    account_id: acc_id.0,
+                                    order_id: oid_str.clone(),
+                                    key_count,
+                                    timestamp_ms: clock.now_ms(),
+                                });
+                                if red_flower_after_delivery {
+                                    spawn_red_flower_task(
+                                        acc_id,
+                                        OrderId::new(oid_str),
+                                        red_flower_delay,
+                                        "after_delivery",
+                                        delivery.clone(),
+                                        proto.clone(),
+                                        sig_tx.clone(),
+                                        events_tx.clone(),
+                                        clock.clone(),
+                                        cancel.clone(),
+                                        snapshot.clone(),
+                                    );
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.is_session_fatal() => {
+                                let kind = match &e {
+                                    xh_delivery::DeliveryError::Protocol(pe) => {
+                                        pe.risk_kind().unwrap_or(RiskKind::Unknown)
+                                    }
+                                    _ => RiskKind::Unknown,
+                                };
+                                let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                    kind,
+                                    detail: e.to_string(),
+                                });
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(account_id = %acc_id, order_id = %summary.order_id, error = %e, "payment-hint delivery error");
+                            }
+                        }
+                    }
+                });
+            }
+            ProtocolEvent::OrderCompleted(completed) => {
+                if !self.config.auto_red_flower_enabled
+                    || self.config.auto_red_flower_trigger != "after_confirm"
+                {
+                    return;
+                }
+                let delivery = self.deps.delivery.clone();
+                let proto: Arc<dyn XianyuProtocol> = self.protocol.clone();
+                let acc_id = self.config.account_id;
+                let sig_tx = self.sig_tx.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                let delay = Duration::from_secs(
+                    self.config.auto_red_flower_delay_secs.max(0) as u64,
+                );
+                let cancel = self.reply_cancel.clone();
+                let snapshot = self.snapshot.clone();
+
+                tokio::spawn(async move {
+                    let order_id = match completed.order_id {
+                        Some(oid) => oid,
+                        None => {
+                            match delivery
+                                .repo()
+                                .find_latest_order_for_buyer(
+                                    acc_id.0,
+                                    completed.buyer_id.as_ref().map(|b| b.as_str()),
+                                    completed.session_id.as_ref().map(|s| s.as_str()),
+                                    completed.item_id.as_ref().map(|i| i.as_str()),
+                                )
+                                .await
+                            {
+                                Ok(Some(oid)) => OrderId::new(oid),
+                                _ => return,
+                            }
+                        }
+                    };
+                    spawn_red_flower_task(
+                        acc_id,
+                        order_id,
+                        delay,
+                        "after_confirm",
+                        delivery,
+                        proto,
+                        sig_tx,
+                        events_tx,
+                        clock,
+                        cancel,
+                        snapshot,
+                    );
+                });
+            }
+            ProtocolEvent::BuyerRated(rated) => {
+                let delivery = self.deps.delivery.clone();
+                let proto: Arc<dyn XianyuProtocol> = self.protocol.clone();
+                let acc_id = self.config.account_id;
+                let auto_rate = self.config.auto_rate_enabled;
+                let delay_secs = self.config.auto_rate_delay_secs.max(0) as u64;
+                let rate_content = self.config.auto_rate_content.clone();
+                let sig_tx = self.sig_tx.clone();
+                let events_tx = self.deps.events_tx.clone();
+                let clock = self.deps.clock.clone();
+                let cancel = self.reply_cancel.clone();
+                let snapshot = self.snapshot.clone();
+
+                tokio::spawn(async move {
+                    if let Some(ref oid) = rated.order_id {
+                        let _ = delivery
+                            .repo()
+                            .record_buyer_rated(oid.as_str(), rated.rated_at_ms)
+                            .await;
+                    }
+                    if !auto_rate {
+                        return;
+                    }
+
+                    // 已知 order_id 时在 sleep 前预先认领幂等槽位，彻底杜绝重复 WS 推送在内存中堆积多个等待任务
+                    let preclaimed_oid = if let Some(ref oid) = rated.order_id {
+                        let now = clock.now_ms();
+                        let scheduled_at = now + (delay_secs as i64) * 1_000;
+                        match delivery
+                            .repo()
+                            .claim_post_action(
+                                acc_id.0,
+                                oid.as_str(),
+                                "auto_rate",
+                                Some(&rate_content),
+                                scheduled_at,
+                                now,
+                            )
+                            .await
+                        {
+                            Ok(true) => Some(oid.clone()),
+                            Ok(false) => return,
+                            Err(e) => {
+                                warn!(account_id = %acc_id, order_id = %oid, error = %e, "pre-claim auto_rate failed");
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    info!(
+                        account_id = %acc_id,
+                        order_id = ?rated.order_id,
+                        delay_secs,
+                        "buyer review detected; scheduling auto positive review"
+                    );
+                    if delay_secs > 0 {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                        }
+                    }
+
+                    // 唤醒后复核账号仍在线且自动好评仍处于开启状态（防止暂停/熔断期间继续请求平台）
+                    let (still_active, live_content) = {
+                        let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
+                        (
+                            snap.status == AccountStatus::Online && snap.auto_rate_enabled,
+                            snap.auto_rate_content.clone(),
+                        )
+                    };
+                    let final_content = if live_content.trim().is_empty() {
+                        rate_content
+                    } else {
+                        live_content
+                    };
+                    if !still_active {
+                        if let Some(oid) = preclaimed_oid {
+                            let ts = clock.now_ms();
+                            let _ = delivery
+                                .repo()
+                                .fail_post_action(
+                                    acc_id.0,
+                                    oid.as_str(),
+                                    "auto_rate",
+                                    "cancelled: account paused or auto_rate disabled during delay",
+                                    ts,
+                                )
+                                .await;
+                        }
+                        return;
+                    }
+
+                    // 解析目标订单号：优先使用已认领的 order_id；缺失时优先查远端待评列表，仅在远端异常时谨慎按 item_id 强匹配回退
+                    let mut target_orders: Vec<(OrderId, bool)> = Vec::new();
+                    if let Some(oid) = preclaimed_oid {
+                        target_orders.push((oid, true));
+                    } else {
+                        match proto.list_pending_rates().await {
+                            Ok(pending) => {
+                                for p in pending {
+                                    if !p.buyer_rated {
+                                        continue;
+                                    }
+                                    let buyer_match = rated.buyer_id.is_none()
+                                        || p.buyer_id.is_none()
+                                        || p.buyer_id == rated.buyer_id;
+                                    if buyer_match {
+                                        target_orders.push((p.order_id, false));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!(account_id = %acc_id, error = %e, "list_pending_rates failed after BuyerRated; attempting strict local fallback");
+                                if rated.item_id.is_some() {
+                                    if let Ok(Some(oid)) = delivery
+                                        .repo()
+                                        .find_latest_order_for_buyer(
+                                            acc_id.0,
+                                            rated.buyer_id.as_ref().map(|b| b.as_str()),
+                                            rated.session_id.as_ref().map(|s| s.as_str()),
+                                            rated.item_id.as_ref().map(|i| i.as_str()),
+                                        )
+                                        .await
+                                    {
+                                        target_orders.push((OrderId::new(oid), false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (oid, already_claimed) in target_orders {
+                        if !already_claimed {
+                            let now = clock.now_ms();
+                            let claimed = match delivery
+                                .repo()
+                                .claim_post_action(
+                                    acc_id.0,
+                                    oid.as_str(),
+                                    "auto_rate",
+                                    Some(&final_content),
+                                    now,
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    warn!(account_id = %acc_id, order_id = %oid, error = %e, "claim auto_rate failed");
+                                    continue;
+                                }
+                            };
+                            if !claimed {
+                                continue;
+                            }
+                        }
+                        match proto.rate_buyer(&oid, &final_content).await {
+                            Ok(()) => {
+                                let ts = clock.now_ms();
+                                let _ = delivery
+                                    .repo()
+                                    .complete_post_action(
+                                        acc_id.0,
+                                        oid.as_str(),
+                                        "auto_rate",
+                                        Some(&final_content),
+                                        ts,
+                                    )
+                                    .await;
+                                info!(account_id = %acc_id, order_id = %oid, "auto positive review succeeded");
+                                let _ = events_tx.send(SupervisorEvent::AutoRateCompleted {
+                                    account_id: acc_id.0,
+                                    order_id: oid.into_inner(),
+                                    timestamp_ms: ts,
+                                });
+                            }
+                            Err(e) => {
+                                let ts = clock.now_ms();
+                                let _ = delivery
+                                    .repo()
+                                    .fail_post_action(
+                                        acc_id.0,
+                                        oid.as_str(),
+                                        "auto_rate",
+                                        &e.to_string(),
+                                        ts,
+                                    )
+                                    .await;
+                                warn!(account_id = %acc_id, order_id = %oid, error = %e, "auto positive review failed");
+                                if e.is_session_fatal() {
+                                    let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                        kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                                        detail: e.to_string(),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             ProtocolEvent::OrderRefunded(refund) => {
                 let delivery = self.deps.delivery.clone();
+                let proto: Arc<dyn XianyuProtocol> = self.protocol.clone();
+                let acc_id = self.config.account_id;
                 self.delivery_tracker.spawn(async move {
                     if let Err(e) = delivery
-                        .handle_order_refunded(&refund.order_id, refund.reason.as_deref())
+                        .handle_verified_order_refunded(
+                            acc_id,
+                            proto.as_ref(),
+                            &refund.order_id,
+                            refund.reason.as_deref(),
+                        )
                         .await
                     {
-                        warn!(order_id = %refund.order_id, error = %e, "refund handling failed");
+                        warn!(account_id = %acc_id, order_id = %refund.order_id, error = %e, "verified refund handling failed");
                     }
                 });
             }
@@ -551,6 +1234,13 @@ impl AccountActor {
                 let sig_tx = self.sig_tx.clone();
                 let events_tx = self.deps.events_tx.clone();
                 let clock = self.deps.clock.clone();
+                let delivery = self.deps.delivery.clone();
+                let snapshot = self.snapshot.clone();
+                let red_flower_after_delivery = self.config.auto_red_flower_enabled
+                    && self.config.auto_red_flower_trigger == "after_delivery";
+                let red_flower_delay = Duration::from_secs(
+                    self.config.auto_red_flower_delay_secs.max(0) as u64,
+                );
 
                 // 发货确认词触发的发货也可能发生在此任务内，因此同样纳入 delivery_tracker
                 self.delivery_tracker.spawn(async move {
@@ -589,44 +1279,117 @@ impl AccountActor {
                         }
                     };
 
-                    if let ReplyDecision::Reply { text, source, .. } = decision {
-                        if !reply_delay.is_zero() {
-                            tokio::select! {
-                                _ = cancel.cancelled() => return,
-                                _ = tokio::time::sleep(reply_delay) => {}
+                    match decision {
+                        ReplyDecision::DelegatedToDelivery { outcomes } => {
+                            for out in outcomes {
+                                if let DeliveryOutcome::Completed {
+                                    order_id,
+                                    key_count,
+                                } = out
+                                {
+                                    let oid_str = order_id.as_str().to_owned();
+                                    let _ = events_tx.send(SupervisorEvent::DeliveryCompleted {
+                                        account_id: acc_id.0,
+                                        order_id: oid_str.clone(),
+                                        key_count,
+                                        timestamp_ms: clock.now_ms(),
+                                    });
+                                    if red_flower_after_delivery {
+                                        spawn_red_flower_task(
+                                            acc_id,
+                                            OrderId::new(oid_str),
+                                            red_flower_delay,
+                                            "after_delivery",
+                                            delivery.clone(),
+                                            proto.clone(),
+                                            sig_tx.clone(),
+                                            events_tx.clone(),
+                                            clock.clone(),
+                                            cancel.clone(),
+                                            snapshot.clone(),
+                                        );
+                                    }
+                                }
                             }
                         }
-                        match proto.send_text_message(&target, &text).await {
-                            Ok(receipt) => {
-                                let _ = responder
-                                    .record_sent_reply(
-                                        acc_id,
-                                        session_id.as_str(),
-                                        receipt.message_id.as_ref().map(|m| m.as_str()),
-                                        item_id.as_ref().map(|i| i.as_str()),
-                                        &text,
+                        ReplyDecision::Reply {
+                            text,
+                            image_url,
+                            source,
+                            ..
+                        } => {
+                            if !reply_delay.is_zero() {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return,
+                                    _ = tokio::time::sleep(reply_delay) => {}
+                                }
+                            }
+                            match proto.send_text_message(&target, &text).await {
+                                Ok(receipt) => {
+                                    let _ = responder
+                                        .record_sent_reply(
+                                            acc_id,
+                                            session_id.as_str(),
+                                            receipt.message_id.as_ref().map(|m| m.as_str()),
+                                            item_id.as_ref().map(|i| i.as_str()),
+                                            &text,
+                                            source,
+                                        )
+                                        .await;
+                                    let _ = events_tx.send(SupervisorEvent::ChatReplied {
+                                        account_id: acc_id.0,
+                                        session_id: session_id.into_inner(),
                                         source,
-                                    )
-                                    .await;
-                                let _ = events_tx.send(SupervisorEvent::ChatReplied {
-                                    account_id: acc_id.0,
-                                    session_id: session_id.into_inner(),
-                                    source,
-                                    timestamp_ms: clock.now_ms(),
-                                });
-                            }
-                            Err(e) if e.is_session_fatal() => {
-                                let _ = sig_tx.send(InternalSignal::FatalRisk {
-                                    kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
-                                    detail: e.to_string(),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = sig_tx.send(InternalSignal::TransientError {
-                                    detail: format!("send reply failed: {e}"),
-                                });
+                                        timestamp_ms: clock.now_ms(),
+                                    });
+                                    if let Some(img_url) = image_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|u| !u.is_empty())
+                                    {
+                                        match xh_delivery::fetch_public_image_bytes(
+                                            img_url,
+                                            Duration::from_secs(10),
+                                            5 * 1024 * 1024,
+                                            false,
+                                        )
+                                        .await
+                                        {
+                                            Ok(bytes) => {
+                                                if let Err(e) =
+                                                    proto.send_image_message(&target, &bytes).await
+                                                {
+                                                    warn!(
+                                                        account_id = %acc_id,
+                                                        error = %e,
+                                                        "failed sending reply_image_url attachment"
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    account_id = %acc_id,
+                                                    error = %e,
+                                                    "failed downloading reply_image_url attachment"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) if e.is_session_fatal() => {
+                                    let _ = sig_tx.send(InternalSignal::FatalRisk {
+                                        kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                                        detail: e.to_string(),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = sig_tx.send(InternalSignal::TransientError {
+                                        detail: format!("send reply failed: {e}"),
+                                    });
+                                }
                             }
                         }
+                        ReplyDecision::Suppressed { .. } | ReplyDecision::NoReply => {}
                     }
                 });
             }
@@ -765,6 +1528,37 @@ impl AccountActor {
         }
     }
 
+    async fn sync_cookie_to_db_if_changed(&mut self) {
+        let Some(latest) = self.protocol.current_cookie() else {
+            return;
+        };
+        if latest.is_empty() || latest.expose() == self.config.cookie.expose() {
+            return;
+        }
+        let now = self.deps.clock.now_ms();
+        match self
+            .deps
+            .repo
+            .persist_refreshed_cookie(self.config.account_id, latest.expose(), now)
+            .await
+        {
+            Ok(()) => {
+                debug!(
+                    account_id = %self.config.account_id,
+                    "persisted refreshed runtime cookie to database"
+                );
+                self.config.cookie = latest;
+            }
+            Err(e) => {
+                warn!(
+                    account_id = %self.config.account_id,
+                    error = %e,
+                    "failed persisting refreshed cookie to database"
+                );
+            }
+        }
+    }
+
     async fn set_status(
         &mut self,
         status: AccountStatus,
@@ -816,10 +1610,123 @@ impl AccountActor {
         snap.auto_reply_enabled = self.config.auto_reply_enabled;
         snap.auto_delivery_enabled = self.config.auto_delivery_enabled;
         snap.ai_enabled = self.config.ai_enabled;
+        snap.auto_rate_enabled = self.config.auto_rate_enabled;
+        snap.auto_rate_delay_secs = self.config.auto_rate_delay_secs;
+        snap.auto_rate_content = self.config.auto_rate_content.clone();
+        snap.auto_red_flower_enabled = self.config.auto_red_flower_enabled;
+        snap.auto_red_flower_delay_secs = self.config.auto_red_flower_delay_secs;
+        snap.auto_red_flower_trigger = self.config.auto_red_flower_trigger.clone();
         snap.rate_limit_per_min = self.config.rate_limit_per_min;
         snap.consecutive_errors = self.consecutive_errors;
         snap.reconnect_attempts = self.reconnect_attempts;
         snap.last_online_at = self.last_online_at;
         snap.last_error_at = self.last_error_at;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_red_flower_task(
+    acc_id: AccountId,
+    order_id: OrderId,
+    delay: Duration,
+    trigger: &str,
+    delivery: DeliveryEngine,
+    proto: Arc<dyn XianyuProtocol>,
+    sig_tx: mpsc::UnboundedSender<InternalSignal>,
+    events_tx: broadcast::Sender<SupervisorEvent>,
+    clock: Arc<dyn Clock>,
+    cancel: CancellationToken,
+    snapshot: Arc<RwLock<AccountRuntimeSnapshot>>,
+) {
+    let trigger = trigger.to_owned();
+    tokio::spawn(async move {
+        let now = clock.now_ms();
+        let claimed = match delivery
+            .repo()
+            .claim_post_action(
+                acc_id.0,
+                order_id.as_str(),
+                "red_flower",
+                Some(&trigger),
+                now + delay.as_millis() as i64,
+                now,
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(account_id = %acc_id, order_id = %order_id, error = %e, "claim red_flower failed");
+                return;
+            }
+        };
+        if !claimed {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        // 唤醒后复核账号仍在线且自动求小红花仍开启
+        let still_active = {
+            let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
+            snap.status == AccountStatus::Online && snap.auto_red_flower_enabled
+        };
+        if !still_active {
+            let ts = clock.now_ms();
+            let _ = delivery
+                .repo()
+                .fail_post_action(
+                    acc_id.0,
+                    order_id.as_str(),
+                    "red_flower",
+                    "cancelled: account paused or auto_red_flower disabled during delay",
+                    ts,
+                )
+                .await;
+            return;
+        }
+        match proto.request_red_flower(&order_id).await {
+            Ok(()) => {
+                let ts = clock.now_ms();
+                let _ = delivery
+                    .repo()
+                    .complete_post_action(
+                        acc_id.0,
+                        order_id.as_str(),
+                        "red_flower",
+                        Some(&trigger),
+                        ts,
+                    )
+                    .await;
+                info!(account_id = %acc_id, order_id = %order_id, trigger, "auto red-flower request succeeded");
+                let _ = events_tx.send(SupervisorEvent::RedFlowerSent {
+                    account_id: acc_id.0,
+                    order_id: order_id.into_inner(),
+                    timestamp_ms: ts,
+                });
+            }
+            Err(e) => {
+                let ts = clock.now_ms();
+                let _ = delivery
+                    .repo()
+                    .fail_post_action(
+                        acc_id.0,
+                        order_id.as_str(),
+                        "red_flower",
+                        &e.to_string(),
+                        ts,
+                    )
+                    .await;
+                warn!(account_id = %acc_id, order_id = %order_id, error = %e, "auto red-flower request failed");
+                if e.is_session_fatal() {
+                    let _ = sig_tx.send(InternalSignal::FatalRisk {
+                        kind: e.risk_kind().unwrap_or(RiskKind::Unknown),
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        }
+    });
 }

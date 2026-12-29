@@ -13,7 +13,7 @@
 -- ---------------------------------------------------------------------
 CREATE TABLE accounts (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-    name                    TEXT    NOT NULL UNIQUE,          -- 后台备注名
+    name                    TEXT    NOT NULL,                 -- 后台备注名（租户内唯一，见 0002）
     xianyu_user_id          TEXT    UNIQUE,                   -- 平台用户 ID（登录后回填）
     nick                    TEXT,
     protocol_kind           TEXT    NOT NULL DEFAULT 'web',   -- web | mock
@@ -70,7 +70,7 @@ CREATE TABLE items (
 -- ---------------------------------------------------------------------
 CREATE TABLE card_groups (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-    name                    TEXT    NOT NULL UNIQUE,
+    name                    TEXT    NOT NULL,
     description             TEXT,
     low_stock_threshold     BIGINT  NOT NULL DEFAULT 5,
     last_low_stock_alert_at BIGINT,

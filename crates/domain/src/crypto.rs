@@ -35,6 +35,7 @@ pub mod aad {
     pub const BINDING_FIXED_CONTENT: &[u8] = b"delivery_bindings.fixed_content";
     pub const BINDING_API_SECRET: &[u8] = b"delivery_bindings.external_api_secret";
     pub const SETTING_VALUE: &[u8] = b"system_settings.value";
+    pub const REMOTE_SESSION: &[u8] = b"user_sessions.remote_session";
 }
 
 /// 盲索引的域分隔符。

@@ -1,5 +1,6 @@
 //! WebSocket 长连接会话循环：注册帧、心跳保活、读超时检测、出站消息发送、ACK 自动回写与优雅断开。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use xh_domain::ids::AccountId;
 use crate::error::ProtocolError;
 use crate::traits::EventStream;
 use crate::types::ProtocolEvent;
-use crate::web::codec::{DecodedFrame, WsCodec, WsSessionContext};
+use crate::web::codec::{extract_lwp_mid, parse_lwp_response, DecodedFrame, WsCodec, WsSessionContext};
 use crate::web::transport::WsStream;
 
 /// WebSocket 会话运行参数。
@@ -36,8 +37,8 @@ impl Default for WsConfig {
     fn default() -> Self {
         Self {
             connect_timeout_ms: 15_000,
-            heartbeat_interval_ms: 20_000,
-            read_timeout_ms: 65_000,
+            heartbeat_interval_ms: 15_000,
+            read_timeout_ms: 45_000,
             outbound_buffer: 64,
         }
     }
@@ -59,7 +60,8 @@ impl WsConfig {
 
 struct OutboundFrame {
     text: String,
-    reply: oneshot::Sender<Result<(), ProtocolError>>,
+    wait_ack_mid: Option<String>,
+    reply: oneshot::Sender<Result<Option<String>, ProtocolError>>,
 }
 
 /// 已建立 WS 会话的控制句柄。
@@ -81,11 +83,35 @@ impl WsHandle {
         self.outbound_tx
             .send(OutboundFrame {
                 text,
+                wait_ack_mid: None,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| ProtocolError::NotConnected)?;
-        reply_rx.await.map_err(|_| ProtocolError::NotConnected)?
+        reply_rx.await.map_err(|_| ProtocolError::NotConnected)?.map(|_| ())
+    }
+
+    /// 发送一帧 LWP 文本报文，并等待服务端返回对应 `mid` 的 200 ACK 确认（返回服务端消息 ID）。
+    pub async fn send_text_and_wait_ack(
+        &self,
+        mid: String,
+        text: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ProtocolError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.outbound_tx
+            .send(OutboundFrame {
+                text,
+                wait_ack_mid: Some(mid),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| ProtocolError::NotConnected)?;
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(ProtocolError::NotConnected),
+            Err(_) => Err(ProtocolError::Timeout("ws send ACK timeout".into())),
+        }
     }
 
     /// 主动断开连接。
@@ -109,7 +135,14 @@ pub async fn spawn_ws_session(
     register_frames: Vec<String>,
     cfg: WsConfig,
 ) -> Result<(WsHandle, EventStream), ProtocolError> {
-    for frame in register_frames {
+    let mut reg_mid: Option<String> = None;
+    for (idx, frame) in register_frames.into_iter().enumerate() {
+        if idx == 0 {
+            reg_mid = extract_lwp_mid(&frame);
+        } else {
+            // 对齐闲鱼官方 IM 建连节奏：等待 /reg 落盘后再发 /r/SyncStatus/ackDiff
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+        }
         ws.send(Message::Text(frame.into())).await?;
     }
 
@@ -132,6 +165,8 @@ pub async fn spawn_ws_session(
 
         let read_timeout = cfg.read_timeout();
         let mut last_rx = Instant::now();
+        let mut pending_acks: HashMap<String, oneshot::Sender<Result<Option<String>, ProtocolError>>> =
+            HashMap::new();
 
         let disconnect_reason: String = loop {
             tokio::select! {
@@ -149,7 +184,13 @@ pub async fn spawn_ws_session(
                     };
                     match sink.send(Message::Text(frame.text.into())).await {
                         Ok(()) => {
-                            let _ = frame.reply.send(Ok(()));
+                            if let Some(mid) = frame.wait_ack_mid {
+                                // 清理可能已经超时的旧等待者，防内存堆积
+                                pending_acks.retain(|_, tx| !tx.is_closed());
+                                pending_acks.insert(mid, frame.reply);
+                            } else {
+                                let _ = frame.reply.send(Ok(None));
+                            }
                         }
                         Err(e) => {
                             let msg = format!("send failed: {e}");
@@ -190,6 +231,38 @@ pub async fn spawn_ws_session(
                     last_rx = Instant::now();
                     match msg_res {
                         Ok(Message::Text(text)) => {
+                            // 优先匹配出站消息 ACK 与 /reg 注册结果
+                            if let Some((mid, code, reason, ack_message_id)) =
+                                parse_lwp_response(text.as_str())
+                            {
+                                if let Some(waiter) = pending_acks.remove(&mid) {
+                                    let res = if code == 200 {
+                                        Ok(ack_message_id)
+                                    } else if code == 401 || code == 403 {
+                                        Err(ProtocolError::TokenExpired(
+                                            reason.clone().unwrap_or_else(|| format!("ws send code {code}")),
+                                        ))
+                                    } else if code == 429 {
+                                        Err(ProtocolError::RateLimited(
+                                            reason.clone().unwrap_or_else(|| "ws rate limited".into()),
+                                        ))
+                                    } else {
+                                        Err(ProtocolError::Rejected {
+                                            code: code.to_string(),
+                                            message: reason.clone().unwrap_or_else(|| format!("ws send failed (code {code})")),
+                                        })
+                                    };
+                                    let _ = waiter.send(res);
+                                } else if reg_mid.as_deref() == Some(mid.as_str()) && code != 200 {
+                                    let detail = format!(
+                                        "WS /reg rejected (code {code}): {}",
+                                        reason.unwrap_or_else(|| "registration failed".into())
+                                    );
+                                    let _ = event_tx.send(ProtocolEvent::TokenExpired { detail });
+                                    let _ = sink.send(Message::Close(None)).await;
+                                    break format!("ws /reg rejected with code {code}");
+                                }
+                            }
                             match codec.decode_frame(&session_ctx, text.as_str()) {
                                 Ok(decoded) => {
                                     if let Some(reason) = handle_decoded(account_id, decoded, &mut sink, &event_tx).await {
@@ -236,6 +309,9 @@ pub async fn spawn_ws_session(
             }
         };
 
+        for (_, waiter) in pending_acks.drain() {
+            let _ = waiter.send(Err(ProtocolError::NotConnected));
+        }
         debug!(%account_id, reason = %disconnect_reason, "ws session ended");
         let _ = event_tx.send(ProtocolEvent::Disconnected {
             reason: disconnect_reason,

@@ -60,8 +60,19 @@ pub struct QrCodeChallenge {
 pub enum QrPollStatus {
     Pending,
     Scanned,
+    /// 异地/风控触发二次安全核验（如人脸核验二维码）。
+    VerificationRequired {
+        message: String,
+        qr_image_base64: Option<String>,
+        verify_url: Option<String>,
+        expires_at_ms: Option<TimestampMs>,
+    },
     Confirmed(RefreshOutcome),
     Expired,
+    /// 明确取消或失败（附带可读原因）。
+    Failed {
+        reason: String,
+    },
 }
 
 /// 登录态保活与续期抽象。

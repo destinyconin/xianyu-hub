@@ -1,6 +1,6 @@
-//! 系统健康检查、总览统计与告警管理接口。
+//! 系统健康检查、总览统计与告警管理接口（含多用户数据隔离）。
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +11,7 @@ use xh_domain::time::now_ms;
 use xh_storage::DbPool;
 use xh_supervisor::AccountRuntimeSnapshot;
 
+use crate::api::auth::{ensure_account_access, list_owned_account_ids, AuthUser};
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 
@@ -19,6 +20,7 @@ pub async fn healthz(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
     Ok(Json(json!({
         "status": "ok",
         "db_kind": format!("{:?}", state.pool.kind()).to_lowercase(),
+        "desktop_mode": state.is_desktop_mode(),
         "uptime_ms": (now_ms() - state.started_at_ms).max(0),
         "version": env!("CARGO_PKG_VERSION"),
     })))
@@ -53,8 +55,21 @@ fn today_start_ms(now: i64) -> i64 {
     (now / DAY_MS) * DAY_MS
 }
 
-pub async fn overview(State(state): State<AppState>) -> Result<Json<OverviewStats>, ApiError> {
-    let snapshots = state.supervisor.list_snapshots();
+pub async fn overview(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<OverviewStats>, ApiError> {
+    let all_snapshots = state.supervisor.list_snapshots();
+    let snapshots: Vec<AccountRuntimeSnapshot> = if user.is_admin() {
+        all_snapshots
+    } else {
+        let owned = list_owned_account_ids(&state.pool, user.id).await?;
+        all_snapshots
+            .into_iter()
+            .filter(|s| owned.contains(&s.account_id))
+            .collect()
+    };
+
     let mut counts = AccountStatusCounts {
         total_managed: snapshots.len(),
         online: 0,
@@ -75,89 +90,196 @@ pub async fn overview(State(state): State<AppState>) -> Result<Json<OverviewStat
 
     let start_of_day = today_start_ms(now_ms());
 
-    let (today_orders, today_keys, today_failed, manual_cnt, retry_cnt, unack_alerts, group_ids): (
+    let (today_orders, today_keys, today_failed, manual_cnt, retry_cnt, unack_alerts, group_pairs): (
         i64,
         i64,
         i64,
         i64,
         i64,
         i64,
-        Vec<i64>,
+        Vec<(i64, i64)>,
     ) = match &state.pool {
         DbPool::Sqlite(p) => {
-            let (to, tk): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*), COALESCE(SUM(key_count), 0) FROM delivery_records \
-                 WHERE status = 'completed' AND completed_at >= ?",
-            )
-            .bind(start_of_day)
-            .fetch_one(p)
-            .await?;
-            let tf: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records \
-                 WHERE status IN ('delivery_failed', 'manual_intervention_required') AND updated_at >= ?",
-            )
-            .bind(start_of_day)
-            .fetch_one(p)
-            .await?;
-            let mc: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records WHERE status = 'manual_intervention_required'",
-            )
-            .fetch_one(p)
-            .await?;
-            let rc: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records WHERE status IN ('retry_pending', 'delivery_failed')",
-            )
-            .fetch_one(p)
-            .await?;
-            let ua: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM alert_logs WHERE acknowledged = FALSE")
-                    .fetch_one(p)
-                    .await?;
-            let gids: Vec<i64> = sqlx::query_scalar("SELECT id FROM card_groups ORDER BY id ASC")
+            if user.is_admin() {
+                let (to, tk): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COALESCE(SUM(key_count), 0) FROM delivery_records \
+                     WHERE status = 'completed' AND completed_at >= ?",
+                )
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let tf: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records \
+                     WHERE status IN ('delivery_failed', 'manual_intervention_required') AND updated_at >= ?",
+                )
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let mc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records WHERE status = 'manual_intervention_required'",
+                )
+                .fetch_one(p)
+                .await?;
+                let rc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records WHERE status IN ('retry_pending', 'delivery_failed')",
+                )
+                .fetch_one(p)
+                .await?;
+                let ua: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_logs WHERE acknowledged = FALSE",
+                )
+                .fetch_one(p)
+                .await?;
+                let gids: Vec<(i64, i64)> = sqlx::query_as(
+                    "SELECT id, low_stock_threshold FROM card_groups ORDER BY id ASC",
+                )
                 .fetch_all(p)
                 .await?;
-            (to, tk, tf, mc, rc, ua, gids)
+                (to, tk, tf, mc, rc, ua, gids)
+            } else {
+                let (to, tk): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COALESCE(SUM(r.key_count), 0) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = ? AND r.status = 'completed' AND r.completed_at >= ?",
+                )
+                .bind(user.id)
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let tf: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = ? AND r.status IN ('delivery_failed', 'manual_intervention_required') AND r.updated_at >= ?",
+                )
+                .bind(user.id)
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let mc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = ? AND r.status = 'manual_intervention_required'",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let rc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = ? AND r.status IN ('retry_pending', 'delivery_failed')",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let ua: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_logs al \
+                     INNER JOIN accounts a ON a.id = al.account_id \
+                     WHERE a.owner_user_id = ? AND al.acknowledged = FALSE",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let gids: Vec<(i64, i64)> = sqlx::query_as(
+                    "SELECT id, low_stock_threshold FROM card_groups WHERE owner_user_id = ? ORDER BY id ASC",
+                )
+                .bind(user.id)
+                .fetch_all(p)
+                .await?;
+                (to, tk, tf, mc, rc, ua, gids)
+            }
         }
         DbPool::Postgres(p) => {
-            let (to, tk): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*), COALESCE(SUM(key_count), 0)::BIGINT FROM delivery_records \
-                 WHERE status = 'completed' AND completed_at >= $1",
-            )
-            .bind(start_of_day)
-            .fetch_one(p)
-            .await?;
-            let tf: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records \
-                 WHERE status IN ('delivery_failed', 'manual_intervention_required') AND updated_at >= $1",
-            )
-            .bind(start_of_day)
-            .fetch_one(p)
-            .await?;
-            let mc: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records WHERE status = 'manual_intervention_required'",
-            )
-            .fetch_one(p)
-            .await?;
-            let rc: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delivery_records WHERE status IN ('retry_pending', 'delivery_failed')",
-            )
-            .fetch_one(p)
-            .await?;
-            let ua: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM alert_logs WHERE acknowledged = FALSE")
-                    .fetch_one(p)
-                    .await?;
-            let gids: Vec<i64> = sqlx::query_scalar("SELECT id FROM card_groups ORDER BY id ASC")
+            if user.is_admin() {
+                let (to, tk): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COALESCE(SUM(key_count), 0)::BIGINT FROM delivery_records \
+                     WHERE status = 'completed' AND completed_at >= $1",
+                )
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let tf: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records \
+                     WHERE status IN ('delivery_failed', 'manual_intervention_required') AND updated_at >= $1",
+                )
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let mc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records WHERE status = 'manual_intervention_required'",
+                )
+                .fetch_one(p)
+                .await?;
+                let rc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records WHERE status IN ('retry_pending', 'delivery_failed')",
+                )
+                .fetch_one(p)
+                .await?;
+                let ua: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_logs WHERE acknowledged = FALSE",
+                )
+                .fetch_one(p)
+                .await?;
+                let gids: Vec<(i64, i64)> = sqlx::query_as(
+                    "SELECT id, low_stock_threshold FROM card_groups ORDER BY id ASC",
+                )
                 .fetch_all(p)
                 .await?;
-            (to, tk, tf, mc, rc, ua, gids)
+                (to, tk, tf, mc, rc, ua, gids)
+            } else {
+                let (to, tk): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COALESCE(SUM(r.key_count), 0)::BIGINT FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = $1 AND r.status = 'completed' AND r.completed_at >= $2",
+                )
+                .bind(user.id)
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let tf: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = $1 AND r.status IN ('delivery_failed', 'manual_intervention_required') AND r.updated_at >= $2",
+                )
+                .bind(user.id)
+                .bind(start_of_day)
+                .fetch_one(p)
+                .await?;
+                let mc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = $1 AND r.status = 'manual_intervention_required'",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let rc: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM delivery_records r \
+                     INNER JOIN accounts a ON a.id = r.account_id \
+                     WHERE a.owner_user_id = $1 AND r.status IN ('retry_pending', 'delivery_failed')",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let ua: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_logs al \
+                     INNER JOIN accounts a ON a.id = al.account_id \
+                     WHERE a.owner_user_id = $1 AND al.acknowledged = FALSE",
+                )
+                .bind(user.id)
+                .fetch_one(p)
+                .await?;
+                let gids: Vec<(i64, i64)> = sqlx::query_as(
+                    "SELECT id, low_stock_threshold FROM card_groups WHERE owner_user_id = $1 ORDER BY id ASC",
+                )
+                .bind(user.id)
+                .fetch_all(p)
+                .await?;
+                (to, tk, tf, mc, rc, ua, gids)
+            }
         }
     };
 
-    let mut card_stocks = Vec::with_capacity(group_ids.len());
-    for gid in group_ids {
-        card_stocks.push(state.delivery.stock_summary(gid).await?);
-    }
+    let card_stocks = state.delivery.stock_summaries_batch(&group_pairs).await?;
 
     Ok(Json(OverviewStats {
         accounts_summary: counts,
@@ -197,8 +319,12 @@ pub struct AlertLogView {
 
 pub async fn list_alerts(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(q): Query<AlertListQuery>,
 ) -> Result<Json<Vec<AlertLogView>>, ApiError> {
+    if let Some(aid) = q.account_id {
+        ensure_account_access(&state.pool, &user, aid).await?;
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let only_unack = q.unacknowledged.unwrap_or(false);
 
@@ -222,18 +348,32 @@ pub async fn list_alerts(
 
     let out: Vec<AlertLogView> = match &state.pool {
         DbPool::Sqlite(p) => {
-            let mut sql = "SELECT id, account_id, level, category, title, content, channels, sent_ok, error, acknowledged, created_at FROM alert_logs WHERE 1=1".to_owned();
+            let mut sql = if user.is_admin() {
+                "SELECT al.id, al.account_id, al.level, al.category, al.title, al.content, \
+                 al.channels, al.sent_ok, al.error, al.acknowledged, al.created_at \
+                 FROM alert_logs al WHERE 1=1"
+                    .to_owned()
+            } else {
+                "SELECT al.id, al.account_id, al.level, al.category, al.title, al.content, \
+                 al.channels, al.sent_ok, al.error, al.acknowledged, al.created_at \
+                 FROM alert_logs al INNER JOIN accounts a ON a.id = al.account_id \
+                 WHERE a.owner_user_id = ?"
+                    .to_owned()
+            };
             if q.account_id.is_some() {
-                sql.push_str(" AND account_id = ?");
+                sql.push_str(" AND al.account_id = ?");
             }
             if q.category.is_some() {
-                sql.push_str(" AND category = ?");
+                sql.push_str(" AND al.category = ?");
             }
             if only_unack {
-                sql.push_str(" AND acknowledged = FALSE");
+                sql.push_str(" AND al.acknowledged = FALSE");
             }
-            sql.push_str(" ORDER BY id DESC LIMIT ?");
+            sql.push_str(" ORDER BY al.id DESC LIMIT ?");
             let mut query = sqlx::query(&sql);
+            if !user.is_admin() {
+                query = query.bind(user.id);
+            }
             if let Some(aid) = q.account_id {
                 query = query.bind(aid);
             }
@@ -249,21 +389,36 @@ pub async fn list_alerts(
                 .collect::<Result<Vec<_>, _>>()?
         }
         DbPool::Postgres(p) => {
-            let mut sql = "SELECT id, account_id, level, category, title, content, channels, sent_ok, error, acknowledged, created_at FROM alert_logs WHERE 1=1".to_owned();
             let mut idx = 1usize;
+            let mut sql = if user.is_admin() {
+                "SELECT al.id, al.account_id, al.level, al.category, al.title, al.content, \
+                 al.channels, al.sent_ok, al.error, al.acknowledged, al.created_at \
+                 FROM alert_logs al WHERE 1=1"
+                    .to_owned()
+            } else {
+                idx += 1;
+                "SELECT al.id, al.account_id, al.level, al.category, al.title, al.content, \
+                 al.channels, al.sent_ok, al.error, al.acknowledged, al.created_at \
+                 FROM alert_logs al INNER JOIN accounts a ON a.id = al.account_id \
+                 WHERE a.owner_user_id = $1"
+                    .to_owned()
+            };
             if q.account_id.is_some() {
-                sql.push_str(&format!(" AND account_id = ${idx}"));
+                sql.push_str(&format!(" AND al.account_id = ${idx}"));
                 idx += 1;
             }
             if q.category.is_some() {
-                sql.push_str(&format!(" AND category = ${idx}"));
+                sql.push_str(&format!(" AND al.category = ${idx}"));
                 idx += 1;
             }
             if only_unack {
-                sql.push_str(" AND acknowledged = FALSE");
+                sql.push_str(" AND al.acknowledged = FALSE");
             }
-            sql.push_str(&format!(" ORDER BY id DESC LIMIT ${idx}"));
+            sql.push_str(&format!(" ORDER BY al.id DESC LIMIT ${idx}"));
             let mut query = sqlx::query(&sql);
+            if !user.is_admin() {
+                query = query.bind(user.id);
+            }
             if let Some(aid) = q.account_id {
                 query = query.bind(aid);
             }
@@ -285,8 +440,31 @@ pub async fn list_alerts(
 
 pub async fn ack_alert(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
+    if !user.is_admin() {
+        let acc_opt: Option<Option<i64>> = match &state.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query_scalar("SELECT account_id FROM alert_logs WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(p)
+                    .await?
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query_scalar("SELECT account_id FROM alert_logs WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(p)
+                    .await?
+            }
+        };
+        match acc_opt {
+            None => return Err(ApiError::NotFound(format!("告警 {id} 不存在"))),
+            Some(Some(aid)) => ensure_account_access(&state.pool, &user, aid).await?,
+            Some(None) => return Err(ApiError::Forbidden("无权操作全局系统告警".into())),
+        }
+    }
+
     let affected = match &state.pool {
         DbPool::Sqlite(p) => {
             sqlx::query("UPDATE alert_logs SET acknowledged = TRUE WHERE id = ?")

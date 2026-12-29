@@ -1,40 +1,40 @@
-//! 闲鱼 Web 协议客户端骨架。
+//! 闲鱼（Goofish）Web 协议客户端实现。
 //!
-//! 本文件负责：
+//! 负责：
 //! - 账号独立的 HTTP 客户端、代理与 Cookie Jar 管理；
-//! - mtop 风格 HTTP 请求管线（配置检查 -> 签名钩子 -> 发送 -> 信封分类）；
-//! - WS 长连接建立、token 换取（如配置了 `api_ws_token`）、连接替换与主动断开。
-//!
-//! 所有平台具体细节（API 名称、签名算法、WS 帧编解码、JSON 字段路径）均已抽离到同目录的
-//! `endpoints.rs` / `sign.rs` / `codec.rs` / `parse.rs` 中，后续对接开源协议代码时无需改动这里。
+//! - MTOP 签名调用管线（含 `_m_h5_tk` 过期自动读取 Set-Cookie 刷新重试 1 次）；
+//! - WS 长连接建立（先换取 `accessToken`，再按 LWP 协议注册/同步/心跳/收发消息）。
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rand::RngCore;
-use reqwest::cookie::Jar;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tracing::debug;
-use url::Url;
-use xh_domain::account::ProxyConfig;
-use xh_domain::ids::{AccountId, ItemId, OrderId, XianyuUserId};
+use xh_domain::account::{ProxyConfig, RiskKind};
+use xh_domain::ids::{AccountId, ItemId, MessageId, OrderId, XianyuUserId};
 use xh_domain::secret::SecretString;
 use xh_domain::time::now_ms;
 
 use crate::error::ProtocolError;
 use crate::traits::{AccountContext, EventStream, ProtocolFactory, XianyuProtocol};
-use crate::types::{ChatTarget, OrderDetail, SendReceipt};
-use crate::web::codec::{UnimplementedWsCodec, WsCodec, WsSessionContext};
+use crate::types::{
+    ChatTarget, OrderDetail, PendingRateOrder, PendingShipmentSummary, RemoteItemDetail,
+    RemoteItemListPage, SendReceipt,
+};
+use crate::web::codec::{
+    extract_lwp_mid, GoofishWsCodec, UnimplementedWsCodec, WsCodec, WsSessionContext,
+};
 use crate::web::endpoints::{MtopApi, WebEndpoints};
 use crate::web::parse;
-use crate::web::sign::{SignContext, SignProvider, UnimplementedSignProvider};
+use crate::web::sign::{GoofishMtopSignProvider, SignContext, SignProvider, UnimplementedSignProvider};
 use crate::web::transport;
 use crate::web::ws::{self, WsConfig, WsHandle};
 
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,7 +49,7 @@ impl Default for WebClientConfig {
     fn default() -> Self {
         Self {
             endpoints: WebEndpoints::default(),
-            http_timeout_ms: 15_000,
+            http_timeout_ms: 25_000,
             ws: WsConfig::default(),
             default_user_agent: DEFAULT_USER_AGENT.to_owned(),
         }
@@ -64,13 +64,12 @@ impl WebClientConfig {
 
 pub struct WebXianyuClient {
     account_id: AccountId,
-    xianyu_user_id: Option<XianyuUserId>,
+    xianyu_user_id: RwLock<Option<XianyuUserId>>,
     device_id: String,
     user_agent: String,
     proxy: ProxyConfig,
     cfg: WebClientConfig,
     http: reqwest::Client,
-    jar: Arc<Jar>,
     cookie_raw: RwLock<SecretString>,
     signer: Arc<dyn SignProvider>,
     codec: Arc<dyn WsCodec>,
@@ -93,28 +92,43 @@ impl WebXianyuClient {
         signer: Arc<dyn SignProvider>,
         codec: Arc<dyn WsCodec>,
     ) -> Result<Self, ProtocolError> {
-        let jar = Arc::new(Jar::default());
-        seed_cookie_jar(&jar, &cfg.endpoints.cookie_url, ctx.cookie.expose())?;
         let user_agent = ctx
             .user_agent
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| cfg.default_user_agent.clone());
-        let http = transport::build_http_client(&ctx.proxy, jar.clone(), &user_agent, cfg.http_timeout())?;
+        let http = transport::build_http_client(&ctx.proxy, &user_agent, cfg.http_timeout())?;
+        let uid_str = ctx
+            .xianyu_user_id
+            .as_ref()
+            .map(|u| u.as_str())
+            .or_else(|| extract_cookie_value(ctx.cookie.expose(), "unb"));
+        let device_id = generate_goofish_device_id(uid_str, ctx.account_id);
+        let xianyu_user_id = ctx
+            .xianyu_user_id
+            .clone()
+            .or_else(|| uid_str.map(XianyuUserId::new));
         Ok(Self {
             account_id: ctx.account_id,
-            xianyu_user_id: ctx.xianyu_user_id.clone(),
-            device_id: generate_device_id(ctx.account_id),
+            xianyu_user_id: RwLock::new(xianyu_user_id),
+            device_id,
             user_agent,
             proxy: ctx.proxy.clone(),
             cfg,
             http,
-            jar,
             cookie_raw: RwLock::new(ctx.cookie.clone()),
             signer,
             codec,
             ws: Mutex::new(None),
         })
+    }
+
+    fn current_user_id(&self) -> Option<String> {
+        self.xianyu_user_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|u| u.as_str().to_owned())
     }
 
     fn current_cookie(&self) -> SecretString {
@@ -124,64 +138,248 @@ impl WebXianyuClient {
             .clone()
     }
 
-    /// 通用 mtop HTTP 调用管线。
+    fn merge_set_cookies(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        let mut updated = false;
+        let current = self.current_cookie();
+        let mut pairs: Vec<(String, String)> = current
+            .expose()
+            .split(';')
+            .filter_map(|seg| {
+                let (k, v) = seg.split_once('=')?;
+                let k = k.trim();
+                if k.is_empty() {
+                    None
+                } else {
+                    Some((k.to_owned(), v.trim().to_owned()))
+                }
+            })
+            .collect();
+
+        for val in headers.get_all(reqwest::header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else { continue };
+            let Some(first) = raw.split(';').next() else { continue };
+            let Some((k, v)) = first.split_once('=') else { continue };
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || v.is_empty() || v == "\"\"" {
+                continue;
+            }
+            if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == k) {
+                if existing.1 != v {
+                    existing.1 = v.to_owned();
+                    updated = true;
+                }
+            } else {
+                pairs.push((k.to_owned(), v.to_owned()));
+                updated = true;
+            }
+        }
+
+        if updated {
+            let merged = pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            *self.cookie_raw.write().unwrap_or_else(|p| p.into_inner()) =
+                SecretString::new(merged);
+        }
+        updated
+    }
+
+    /// 尝试调用闲鱼官方 `silentHasLogin.do` 静默续期短期会话 Cookie。
+    async fn silent_has_login_refresh(&self) -> bool {
+        let cookie = self.current_cookie();
+        if cookie.is_empty() {
+            return false;
+        }
+        let resp = self
+            .http
+            .post("https://passport.goofish.com/newlogin/silentHasLogin.do")
+            .query(&[
+                ("documentReferer", "https://www.goofish.com/"),
+                ("appName", "xianyu"),
+                ("appEntrance", "xianyu_sdkSilent"),
+                ("fromSite", "0"),
+                ("ltl", "true"),
+            ])
+            .header("Origin", &self.cfg.endpoints.origin)
+            .header(
+                "Referer",
+                format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/')),
+            )
+            .header("Accept", "*/*")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
+            .header("Cookie", cookie.expose())
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) => {
+                let refreshed = self.merge_set_cookies(r.headers());
+                let ok_status = r.status().is_success() || r.status().is_redirection();
+                let body_ok = r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("content")?.get("success")?.as_bool())
+                    .unwrap_or(false);
+                debug!(
+                    account_id = %self.account_id,
+                    refreshed,
+                    ok_status,
+                    body_ok,
+                    "silentHasLogin.do attempted"
+                );
+                refreshed || (ok_status && body_ok)
+            }
+            Err(e) => {
+                debug!(account_id = %self.account_id, error = %e, "silentHasLogin.do failed");
+                false
+            }
+        }
+    }
+
+    /// 通用 mtop HTTP 调用管线（遇到 `_m_h5_tk` 过期或首次缺失时自动合并 Set-Cookie 重试一次）。
     async fn call_mtop(&self, api: &MtopApi, data: &Value) -> Result<Value, ProtocolError> {
+        self.call_mtop_with_opts(api, data, None, None, &[], &[]).await
+    }
+
+    async fn call_mtop_with_opts(
+        &self,
+        api: &MtopApi,
+        data: &Value,
+        origin_override: Option<&str>,
+        referer_override: Option<&str>,
+        extra_query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value, ProtocolError> {
         if !api.is_configured() {
-            // TODO: 对接抓包/参考开源协议实现 —— 在配置或 WebEndpoints 中填入真实 API 名。
             return Err(ProtocolError::NotImplemented(
                 "WebEndpoints: mtop API 尚未配置",
             ));
         }
 
         let data_json = serde_json::to_string(data)?;
-        let ts = now_ms();
-        let cookie = self.current_cookie();
-        let sign_ctx = SignContext {
-            api: &api.name,
-            version: &api.version,
-            data: &data_json,
-            timestamp_ms: ts,
-            cookie_header: cookie.expose(),
-        };
-        let signed = self.signer.sign(&sign_ctx).await?;
-
         let url = self.cfg.endpoints.mtop_url(api);
-        let mut req = self
-            .http
-            .post(&url)
-            .header("Origin", &self.cfg.endpoints.origin)
-            .header("Referer", format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/')))
-            .query(&signed.query)
-            .form(&[("data", data_json.as_str())]);
+        let origin = origin_override.unwrap_or(&self.cfg.endpoints.origin);
+        let default_referer = format!("{}/", origin.trim_end_matches('/'));
+        let referer = referer_override.unwrap_or(&default_referer);
 
-        for (k, v) in &signed.headers {
-            req = req.header(k.as_str(), v.as_str());
+        for attempt in 0..2 {
+            let ts = now_ms();
+            let cookie = self.current_cookie();
+            let sign_ctx = SignContext {
+                api: &api.name,
+                version: &api.version,
+                data: &data_json,
+                timestamp_ms: ts,
+                cookie_header: cookie.expose(),
+            };
+            let signed = self.signer.sign(&sign_ctx).await?;
+
+            let mut req = self
+                .http
+                .post(&url)
+                .header("Origin", origin)
+                .header("Referer", referer)
+                .query(&signed.query)
+                .query(extra_query)
+                .form(&[("data", data_json.as_str())]);
+
+            if !cookie.is_empty() {
+                req = req.header("Cookie", cookie.expose());
+            }
+
+            for (k, v) in &signed.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+
+            debug!(account_id = %self.account_id, api = %api.name, attempt, "calling mtop api");
+            let resp = req.send().await?;
+            let status = resp.status();
+            let refreshed = self.merge_set_cookies(resp.headers());
+            let raw_text = resp.text().await.map_err(|e| {
+                ProtocolError::Network(format!("mtop {} HTTP {} read body: {e}", api.name, status))
+            })?;
+            let body: Value = match serde_json::from_str(&raw_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    let lower = raw_text.to_ascii_lowercase();
+                    if lower.contains("punish")
+                        || lower.contains("rgv587")
+                        || lower.contains("x5sec")
+                        || lower.contains("_____tmd_____")
+                        || lower.contains("sec.taobao.com")
+                        || raw_text.contains("滑块")
+                    {
+                        return Err(ProtocolError::RiskChallenge {
+                            kind: RiskKind::SliderCaptcha,
+                            detail: format!("mtop {} triggered WAF/slider HTML challenge (HTTP {})", api.name, status),
+                        });
+                    }
+                    return Err(ProtocolError::Decode(format!(
+                        "mtop {} HTTP {}: {e}",
+                        api.name, status
+                    )));
+                }
+            };
+
+            match parse::unwrap_mtop_envelope(&body) {
+                Ok(val) => return Ok(val.clone()),
+                Err(ProtocolError::Rejected { ref code, ref message })
+                    if attempt == 0
+                        && refreshed
+                        && (code.starts_with("FAIL_SYS_TOKEN")
+                            || message.contains("h5 token refresh required")) =>
+                {
+                    debug!(account_id = %self.account_id, api = %api.name, "h5 token refreshed from Set-Cookie, retrying mtop call");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
-        debug!(account_id = %self.account_id, api = %api.name, "calling mtop api");
-        let resp = req.send().await?;
-        let status = resp.status();
-        let body: Value = resp.json().await.map_err(|e| {
-            ProtocolError::Decode(format!("mtop {} HTTP {}: {e}", api.name, status))
-        })?;
-        Ok(parse::unwrap_mtop_envelope(&body)?.clone())
+        Err(ProtocolError::Network("mtop retry exhausted".into()))
     }
 
     async fn upload_image(&self, image: &[u8]) -> Result<String, ProtocolError> {
         let url = &self.cfg.endpoints.image_upload_url;
         if url.is_empty() || url.starts_with("TODO") {
-            // TODO: 对接抓包/参考开源协议实现
             return Err(ProtocolError::NotImplemented(
                 "WebEndpoints::image_upload_url 尚未配置",
             ));
         }
-        let resp = self
+        let (ext, mime) = detect_image_type(image);
+        let filename = format!("img_{:012x}.{ext}", rand::random::<u64>() & 0xffff_ffff_ffff);
+        let boundary = format!("----XianyuHubBoundary{:016x}", rand::random::<u64>());
+        let mut payload = Vec::with_capacity(image.len() + 256);
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(image);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let cookie = self.current_cookie();
+        let mut req = self
             .http
             .post(url)
             .header("Origin", &self.cfg.endpoints.origin)
-            .body(image.to_vec())
-            .send()
-            .await?;
+            .header("Referer", format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/')))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(payload);
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie.expose());
+        }
+        let resp = req.send().await?;
         let body: Value = resp.json().await?;
         parse::parse_image_upload(&body)
     }
@@ -190,6 +388,7 @@ impl WebXianyuClient {
         let mut headers = vec![
             ("Origin".to_owned(), self.cfg.endpoints.origin.clone()),
             ("User-Agent".to_owned(), self.user_agent.clone()),
+            ("Accept-Language".to_owned(), "zh-CN,zh;q=0.9".to_owned()),
         ];
         let cookie = self.current_cookie();
         if !cookie.is_empty() {
@@ -214,24 +413,60 @@ impl XianyuProtocol for WebXianyuClient {
     }
 
     async fn connect_ws(&self) -> Result<EventStream, ProtocolError> {
+        let cookie = self.current_cookie();
+        if cookie.is_empty() {
+            return Err(ProtocolError::TokenExpired(
+                "账号尚未配置 Cookie，请先扫码登录或粘贴闲鱼 Cookie".into(),
+            ));
+        }
+
         let access_token = if self.cfg.endpoints.api_ws_token.is_configured() {
-            let data = self
-                .call_mtop(
+            let token_payload = json!({
+                "appKey": self.cfg.endpoints.ws_app_key,
+                "deviceId": self.device_id,
+            });
+            let data = match self
+                .call_mtop_with_opts(
                     &self.cfg.endpoints.api_ws_token,
-                    &json!({ "deviceId": self.device_id }),
+                    &token_payload,
+                    None,
+                    None,
+                    &[("spm_cnt", "a21ybx.im.0.0")],
+                    &[],
                 )
-                .await?;
+                .await
+            {
+                Ok(d) => d,
+                Err(ProtocolError::TokenExpired(_)) => {
+                    // 会话短期失效时先尝试官方 silentHasLogin.do 静默续期再重试一次
+                    if self.silent_has_login_refresh().await {
+                        self.call_mtop_with_opts(
+                            &self.cfg.endpoints.api_ws_token,
+                            &token_payload,
+                            None,
+                            None,
+                            &[("spm_cnt", "a21ybx.im.0.0")],
+                            &[],
+                        )
+                        .await?
+                    } else {
+                        return Err(ProtocolError::TokenExpired(
+                            "登录会话已失效，静默续期未通过，请重新扫码更新 Cookie".into(),
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             Some(parse::parse_ws_access_token(&data)?)
         } else {
             None
         };
 
         let session_ctx = WsSessionContext {
-            user_id: self.xianyu_user_id.as_ref().map(|u| u.as_str().to_owned()),
+            user_id: self.current_user_id(),
             device_id: self.device_id.clone(),
             access_token,
         };
-        // 先校验 codec 是否已实现，避免未对接时向远端发起无效 TCP/TLS 连接。
         let register_frames = self.codec.register_frames(&session_ctx)?;
 
         let headers = self.ws_handshake_headers();
@@ -275,9 +510,17 @@ impl XianyuProtocol for WebXianyuClient {
         let frame = self
             .codec
             .encode_text_message(handle.session_ctx(), target, text)?;
-        handle.send_text(frame).await?;
+        let message_id = if let Some(mid) = extract_lwp_mid(&frame) {
+            handle
+                .send_text_and_wait_ack(mid, frame, Duration::from_secs(10))
+                .await?
+                .map(MessageId::new)
+        } else {
+            handle.send_text(frame).await?;
+            None
+        };
         Ok(SendReceipt {
-            message_id: None,
+            message_id,
             sent_at_ms: now_ms(),
         })
     }
@@ -292,36 +535,64 @@ impl XianyuProtocol for WebXianyuClient {
         let frame = self
             .codec
             .encode_image_message(handle.session_ctx(), target, &image_url)?;
-        handle.send_text(frame).await?;
+        let message_id = if let Some(mid) = extract_lwp_mid(&frame) {
+            handle
+                .send_text_and_wait_ack(mid, frame, Duration::from_secs(10))
+                .await?
+                .map(MessageId::new)
+        } else {
+            handle.send_text(frame).await?;
+            None
+        };
         Ok(SendReceipt {
-            message_id: None,
+            message_id,
             sent_at_ms: now_ms(),
         })
     }
 
     async fn fetch_order_detail(&self, order_id: &OrderId) -> Result<OrderDetail, ProtocolError> {
-        // TODO: 对接抓包/参考开源协议实现 —— 按实际抓包调整请求参数键名。
         let data = self
-            .call_mtop(
+            .call_mtop_with_opts(
                 &self.cfg.endpoints.api_order_detail,
-                &json!({ "orderId": order_id.as_str() }),
+                &json!({ "tid": order_id.as_str() }),
+                None,
+                None,
+                &[("spm_cnt", "a21ybx.order-detail.0.0")],
+                &[],
             )
             .await?;
         parse::parse_order_detail(order_id, &data)
     }
 
     async fn confirm_virtual_shipment(&self, order_id: &OrderId) -> Result<(), ProtocolError> {
-        // TODO: 对接抓包/参考开源协议实现 —— 按实际抓包调整请求参数键名。
-        self.call_mtop(
-            &self.cfg.endpoints.api_confirm_shipment,
-            &json!({ "orderId": order_id.as_str() }),
-        )
-        .await?;
-        Ok(())
+        match self
+            .call_mtop(
+                &self.cfg.endpoints.api_confirm_shipment,
+                &json!({
+                    "orderId": order_id.as_str(),
+                    "tradeText": "",
+                    "picList": [],
+                    "newUnconsign": true,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // 闲鱼平台已发货时返回 ORDER_ALREADY_DELIVERY / 已发货成功，按幂等成功处理
+            Err(ProtocolError::Rejected { ref code, ref message })
+                if code.contains("ORDER_ALREADY_DELIVERY")
+                    || message.contains("ORDER_ALREADY_DELIVERY")
+                    || message.contains("已发货成功")
+                    || message.contains("已发货") =>
+            {
+                debug!(account_id = %self.account_id, order_id = %order_id, code = %code, "order already shipped remotely; treating as idempotent success");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn polish_item(&self, item_id: &ItemId) -> Result<(), ProtocolError> {
-        // TODO: 对接抓包/参考开源协议实现 —— 按实际抓包调整请求参数键名。
         self.call_mtop(
             &self.cfg.endpoints.api_polish_item,
             &json!({ "itemId": item_id.as_str() }),
@@ -331,49 +602,301 @@ impl XianyuProtocol for WebXianyuClient {
     }
 
     async fn list_pending_shipments(&self) -> Result<Vec<OrderId>, ProtocolError> {
-        // TODO: 对接抓包/参考开源协议实现 —— 按实际抓包调整筛选条件与分页。
+        Ok(self
+            .list_pending_shipment_summaries()
+            .await?
+            .into_iter()
+            .map(|s| s.order_id)
+            .collect())
+    }
+
+    async fn list_pending_shipment_summaries(
+        &self,
+    ) -> Result<Vec<PendingShipmentSummary>, ProtocolError> {
         let data = self
-            .call_mtop(&self.cfg.endpoints.api_pending_orders, &json!({}))
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_pending_orders,
+                &json!({
+                    "pageNumber": 1,
+                    "rowsPerPage": 20,
+                    "orderIds": "",
+                    "queryCode": "NOT_SHIP",
+                    "orderSearchParam": "{}",
+                }),
+                Some("https://seller.goofish.com"),
+                Some("https://seller.goofish.com/"),
+                &[
+                    ("valueType", "string"),
+                    ("spm_cnt", "a21107h.42826273.0.0"),
+                ],
+                &[],
+            )
             .await?;
-        parse::parse_pending_orders(&data)
+        parse::parse_pending_shipment_summaries(&data)
+    }
+
+    async fn rate_buyer(&self, order_id: &OrderId, content: &str) -> Result<(), ProtocolError> {
+        let feedback = content.trim();
+        let feedback = if feedback.is_empty() {
+            "感谢您的认可与支持，交易非常愉快，欢迎下次再来~"
+        } else {
+            feedback
+        };
+        let res = self
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_rate_create,
+                &json!({
+                    "tradeId": order_id.as_str(),
+                    "feedback": feedback,
+                    "rate": 1,
+                    "createOrAppend": true,
+                }),
+                Some("https://seller.goofish.com"),
+                Some("https://seller.goofish.com/"),
+                &[],
+                &[],
+            )
+            .await
+            .and_then(|data| check_mtop_biz_success("rate_create", &data));
+        match res {
+            Ok(()) => Ok(()),
+            Err(ProtocolError::Rejected { ref code, ref message })
+                if is_already_rated_rejection(code, message) =>
+            {
+                debug!(account_id = %self.account_id, order_id = %order_id, code = %code, "order already rated remotely; treating as idempotent success");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn list_pending_rates(&self) -> Result<Vec<PendingRateOrder>, ProtocolError> {
+        let data = self
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_pending_rates,
+                &json!({
+                    "pageNumber": 1,
+                    "rowsPerPage": 20,
+                    "sellerRateStatus": "5",
+                }),
+                Some("https://seller.goofish.com"),
+                Some("https://seller.goofish.com/"),
+                &[],
+                &[],
+            )
+            .await?;
+        parse::parse_pending_rates(&data)
+    }
+
+    async fn request_red_flower(&self, order_id: &OrderId) -> Result<(), ProtocolError> {
+        let res = self
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_red_flower,
+                &json!({
+                    "orderId": order_id.as_str(),
+                }),
+                Some("https://seller.goofish.com"),
+                Some("https://seller.goofish.com/"),
+                &[],
+                &[],
+            )
+            .await
+            .and_then(|data| check_mtop_biz_success("red_flower", &data));
+        match res {
+            Ok(()) => Ok(()),
+            Err(ProtocolError::Rejected { ref code, ref message })
+                if is_already_red_flower_rejection(code, message) =>
+            {
+                debug!(account_id = %self.account_id, order_id = %order_id, code = %code, "red flower already requested; treating as idempotent success");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn list_remote_items(
+        &self,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteItemListPage, ProtocolError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+
+        // 1. 若鱼小铺接口已配置，优先尝试拉取（鱼小铺账号可直接获得库存与多规格 SKU 明细）
+        if self.cfg.endpoints.api_seller_item_list.is_configured() {
+            let seller_res = self
+                .call_mtop_with_opts(
+                    &self.cfg.endpoints.api_seller_item_list,
+                    &json!({
+                        "pageNo": page,
+                        "pageSize": page_size,
+                        "bizType": "commonPro",
+                        "searchRequest": "{}",
+                        "itemStatus": "0",
+                    }),
+                    Some("https://seller.goofish.com"),
+                    Some("https://seller.goofish.com/?site=COMMONPRO"),
+                    &[
+                        ("spm_cnt", "a21107h.42826273.0.0"),
+                        ("needLoginPC", "true"),
+                    ],
+                    &[
+                        ("idle_site_biz_code", "COMMONPRO"),
+                        ("idle_user_group_member_id", ""),
+                    ],
+                )
+                .await;
+            if let Ok(data) = seller_res {
+                let parsed = parse::parse_seller_item_list(&data, page, page_size)?;
+                if !parsed.items.is_empty() || page > 1 {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2. 回退个人版在售商品列表（mtop.idle.web.xyh.item.list，适用所有个人闲鱼账号）
+        let uid = self.current_user_id().ok_or_else(|| {
+            ProtocolError::TokenExpired("无法识别当前账号的闲鱼用户 ID（unb），请检查 Cookie".into())
+        })?;
+        let data = self
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_item_list,
+                &json!({
+                    "needGroupInfo": false,
+                    "pageNumber": page,
+                    "pageSize": page_size,
+                    "groupName": "在售",
+                    "groupId": "58877261",
+                    "defaultGroup": true,
+                    "userId": uid,
+                }),
+                None,
+                None,
+                &[("spm_cnt", "a21ybx.im.0.0")],
+                &[],
+            )
+            .await?;
+        parse::parse_personal_item_list(&data, page, page_size)
+    }
+
+    async fn fetch_remote_item_detail(
+        &self,
+        item_id: &ItemId,
+    ) -> Result<RemoteItemDetail, ProtocolError> {
+        // 1. 优先走鱼小铺卖家后台编辑详情接口（卖家态鉴权，不触发公开页 pc.detail 滑块风控）
+        if self.cfg.endpoints.api_seller_item_detail.is_configured() {
+            let seller_res = self
+                .call_mtop_with_opts(
+                    &self.cfg.endpoints.api_seller_item_detail,
+                    &json!({ "itemId": item_id.as_str() }),
+                    Some("https://seller.goofish.com"),
+                    Some("https://seller.goofish.com/?site=COMMONPRO"),
+                    &[
+                        ("idle_site_biz_code", "COMMONPRO"),
+                        ("spm_cnt", "a21107h.42826273.0.0"),
+                    ],
+                    &[
+                        ("idle_site_biz_code", "COMMONPRO"),
+                        ("idle_user_group_member_id", ""),
+                    ],
+                )
+                .await;
+            if let Ok(data) = seller_res {
+                if let Ok(parsed) = parse::parse_seller_item_edit_detail(item_id, &data) {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2. 非鱼小铺账号或外部商品时回退公开 pc.detail 接口
+        let data = self
+            .call_mtop_with_opts(
+                &self.cfg.endpoints.api_item_detail,
+                &json!({ "itemId": item_id.as_str() }),
+                None,
+                None,
+                &[("spm_cnt", "a21ybx.item.0.0")],
+                &[],
+            )
+            .await?;
+        parse::parse_remote_item_detail(item_id, &data)
     }
 
     async fn update_cookie(&self, cookie: SecretString) -> Result<(), ProtocolError> {
-        seed_cookie_jar(&self.jar, &self.cfg.endpoints.cookie_url, cookie.expose())?;
+        if let Some(uid) = extract_cookie_value(cookie.expose(), "unb") {
+            *self.xianyu_user_id.write().unwrap_or_else(|p| p.into_inner()) =
+                Some(XianyuUserId::new(uid));
+        }
         *self.cookie_raw.write().unwrap_or_else(|p| p.into_inner()) = cookie;
         Ok(())
     }
-}
 
-/// 将 `k1=v1; k2=v2` 格式的 Cookie 字符串写入 reqwest Cookie Jar。
-fn seed_cookie_jar(jar: &Jar, cookie_url: &str, raw_cookie: &str) -> Result<(), ProtocolError> {
-    let raw = raw_cookie.trim();
-    if raw.is_empty() {
-        return Ok(());
-    }
-    let url = Url::parse(cookie_url)
-        .map_err(|e| ProtocolError::Config(format!("invalid cookie_url {cookie_url}: {e}")))?;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
-        if pair.contains('=') {
-            jar.add_cookie_str(pair, &url);
+    fn current_cookie(&self) -> Option<SecretString> {
+        let c = WebXianyuClient::current_cookie(self);
+        if c.is_empty() {
+            None
+        } else {
+            Some(c)
         }
     }
-    Ok(())
-}
 
-fn generate_device_id(account_id: AccountId) -> String {
-    let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let mut hex = String::with_capacity(16);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+    async fn keepalive_cookie(&self) -> Result<Option<SecretString>, ProtocolError> {
+        let _ = self.silent_has_login_refresh().await;
+        let c = WebXianyuClient::current_cookie(self);
+        if c.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(c))
+        }
     }
-    format!("xh-{}-{hex}", account_id.0)
 }
 
-/// Web 协议工厂：允许注入自定义的 `SignProvider` 与 `WsCodec`。
+fn detect_image_type(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        ("png", "image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("jpg", "image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        ("gif", "image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("webp", "image/webp")
+    } else {
+        ("bin", "application/octet-stream")
+    }
+}
+
+fn extract_cookie_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    for pair in raw.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 生成符合 Goofish IM 规范的 `deviceId`（UUIDv4 + `-{userId}`）。
+fn generate_goofish_device_id(user_id: Option<&str>, account_id: AccountId) -> String {
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let uuid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    );
+    match user_id {
+        Some(uid) if !uid.trim().is_empty() => format!("{uuid}-{uid}"),
+        _ => format!("{uuid}-acc{}", account_id.0),
+    }
+}
+
+/// Web 协议工厂：生产环境使用 [`WebProtocolFactory::goofish`]。
 #[derive(Clone)]
 pub struct WebProtocolFactory {
     cfg: WebClientConfig,
@@ -390,7 +913,14 @@ impl WebProtocolFactory {
         Self { cfg, signer, codec }
     }
 
-    /// 默认骨架工厂（使用未实现的 SignProvider / WsCodec 占位，待对接真实协议）。
+    /// 生产级闲鱼（Goofish）Web 协议工厂。
+    pub fn goofish(cfg: WebClientConfig) -> Self {
+        let signer = Arc::new(GoofishMtopSignProvider::new(cfg.endpoints.mtop_app_key.clone()));
+        let codec = Arc::new(GoofishWsCodec::new(cfg.endpoints.ws_app_key.clone()));
+        Self { cfg, signer, codec }
+    }
+
+    /// 占位骨架工厂（仅供测试快速失败使用）。
     pub fn skeleton(cfg: WebClientConfig) -> Self {
         Self {
             cfg,
@@ -405,6 +935,74 @@ impl ProtocolFactory for WebProtocolFactory {
         let client = WebXianyuClient::new(ctx, self.cfg.clone(), self.signer.clone(), self.codec.clone())?;
         Ok(Arc::new(client))
     }
+}
+
+fn check_mtop_biz_success(api: &str, data: &Value) -> Result<(), ProtocolError> {
+    let biz_failed = data.get("success").and_then(Value::as_bool) == Some(false)
+        || data.get("result").and_then(Value::as_bool) == Some(false);
+    if !biz_failed {
+        return Ok(());
+    }
+    let code = data
+        .get("errCode")
+        .or_else(|| data.get("errorCode"))
+        .or_else(|| data.get("code"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| format!("BIZ_ERROR_{api}"));
+    let message = data
+        .get("errMsg")
+        .or_else(|| data.get("errorMsg"))
+        .or_else(|| data.get("msg"))
+        .or_else(|| data.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("MTOP business success=false")
+        .to_owned();
+    Err(ProtocolError::Rejected { code, message })
+}
+
+fn is_non_idempotent_order_error(code_upper: &str, msg: &str) -> bool {
+    code_upper.contains("CLOSED")
+        || code_upper.contains("CANCEL")
+        || code_upper.contains("REFUND")
+        || code_upper.contains("NOT_EXIST")
+        || msg.contains("已关闭")
+        || msg.contains("已取消")
+        || msg.contains("已退款")
+        || msg.contains("不存在")
+}
+
+fn is_already_rated_rejection(code: &str, message: &str) -> bool {
+    let cu = code.to_ascii_uppercase();
+    if is_non_idempotent_order_error(&cu, message) {
+        return false;
+    }
+    cu.contains("ALREADY_RATE")
+        || cu.contains("RATE_ALREADY")
+        || cu.contains("DUPLICATE_RATE")
+        || cu.contains("HAS_RATED")
+        || message.contains("已评价")
+        || message.contains("已经评价")
+        || message.contains("重复评价")
+        || message.contains("不可重复评")
+}
+
+fn is_already_red_flower_rejection(code: &str, message: &str) -> bool {
+    let cu = code.to_ascii_uppercase();
+    if is_non_idempotent_order_error(&cu, message) {
+        return false;
+    }
+    cu.contains("ALREADY_SEND")
+        || cu.contains("ALREADY_FLOWER")
+        || cu.contains("ALREADY_REQUEST")
+        || cu.contains("DUPLICATE")
+        || message.contains("已发送")
+        || message.contains("已求过")
+        || message.contains("已经求")
+        || message.contains("不可重复")
 }
 
 #[cfg(test)]
@@ -437,5 +1035,16 @@ mod tests {
             .update_cookie(SecretString::new("unb=200; _m_h5_tk=abc_1"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn goofish_factory_requires_cookie_before_connecting() {
+        let factory = WebProtocolFactory::goofish(WebClientConfig::default());
+        let ctx = AccountContext::new(AccountId(2), "acc2");
+        let client = factory.create(&ctx).unwrap();
+        assert!(matches!(
+            client.connect_ws().await,
+            Err(ProtocolError::TokenExpired(_))
+        ));
     }
 }

@@ -424,6 +424,15 @@ impl ResponderRepo {
         input: &CreateRuleInput,
         now: TimestampMs,
     ) -> Result<ReplyRule, ResponderError> {
+        self.create_rule_with_owner(None, input, now).await
+    }
+
+    pub async fn create_rule_with_owner(
+        &self,
+        owner_user_id: Option<i64>,
+        input: &CreateRuleInput,
+        now: TimestampMs,
+    ) -> Result<ReplyRule, ResponderError> {
         if input.match_type == MatchType::Regex {
             regex::Regex::new(&input.pattern).map_err(|e| ResponderError::InvalidRegex {
                 pattern: input.pattern.clone(),
@@ -434,11 +443,12 @@ impl ResponderRepo {
             DbPool::Sqlite(p) => {
                 let sql = format!(
                     "INSERT INTO reply_rules \
-                     (account_id, item_id, layer, match_type, pattern, reply_content, \
+                     (owner_user_id, account_id, item_id, layer, match_type, pattern, reply_content, \
                       reply_image_url, priority, enabled, created_at, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {RULE_COLS}"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {RULE_COLS}"
                 );
                 let row = sqlx::query(&sql)
+                    .bind(owner_user_id)
                     .bind(input.account_id)
                     .bind(input.item_id.as_deref())
                     .bind(input.layer.as_str())
@@ -457,11 +467,12 @@ impl ResponderRepo {
             DbPool::Postgres(p) => {
                 let sql = format!(
                     "INSERT INTO reply_rules \
-                     (account_id, item_id, layer, match_type, pattern, reply_content, \
+                     (owner_user_id, account_id, item_id, layer, match_type, pattern, reply_content, \
                       reply_image_url, priority, enabled, created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {RULE_COLS}"
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING {RULE_COLS}"
                 );
                 let row = sqlx::query(&sql)
+                    .bind(owner_user_id)
                     .bind(input.account_id)
                     .bind(input.item_id.as_deref())
                     .bind(input.layer.as_str())
@@ -480,7 +491,7 @@ impl ResponderRepo {
         }
     }
 
-    /// 加载适用于 `(account_id, item_id)` 的全部启用规则。
+    /// 加载适用于 `(account_id, item_id)` 的全部启用规则（多租户严格隔离：全局规则仅作用于同归属用户的账号）。
     pub async fn list_applicable_rules(
         &self,
         account_id: i64,
@@ -491,11 +502,18 @@ impl ResponderRepo {
                 let sql = format!(
                     "SELECT {RULE_COLS} FROM reply_rules \
                      WHERE enabled = TRUE \
-                       AND (account_id IS NULL OR account_id = ?) \
+                       AND ( \
+                         account_id = ? \
+                         OR (account_id IS NULL AND ( \
+                           owner_user_id IS NULL \
+                           OR owner_user_id = (SELECT owner_user_id FROM accounts WHERE id = ?) \
+                         )) \
+                       ) \
                        AND (item_id IS NULL OR item_id = ?) \
                      ORDER BY priority ASC, id ASC"
                 );
                 let rows = sqlx::query(&sql)
+                    .bind(account_id)
                     .bind(account_id)
                     .bind(item_id.unwrap_or(""))
                     .fetch_all(p)
@@ -508,7 +526,13 @@ impl ResponderRepo {
                 let sql = format!(
                     "SELECT {RULE_COLS} FROM reply_rules \
                      WHERE enabled = TRUE \
-                       AND (account_id IS NULL OR account_id = $1) \
+                       AND ( \
+                         account_id = $1 \
+                         OR (account_id IS NULL AND ( \
+                           owner_user_id IS NULL \
+                           OR owner_user_id = (SELECT owner_user_id FROM accounts WHERE id = $1) \
+                         )) \
+                       ) \
                        AND (item_id IS NULL OR item_id = $2) \
                      ORDER BY priority ASC, id ASC"
                 );
@@ -553,22 +577,29 @@ impl ResponderRepo {
         account_id: i64,
         item_id: Option<&str>,
     ) -> Result<Vec<KnowledgeSnippet>, ResponderError> {
-        match &self.pool {
+        let mut snippets: Vec<KnowledgeSnippet> = match &self.pool {
             DbPool::Sqlite(p) => {
                 let rows = sqlx::query(
                     "SELECT id, account_id, item_id, title, content, keywords, enabled \
                      FROM knowledge_snippets \
                      WHERE enabled = TRUE \
-                       AND (account_id IS NULL OR account_id = ?) \
+                       AND ( \
+                         account_id = ? \
+                         OR (account_id IS NULL AND ( \
+                           owner_user_id IS NULL \
+                           OR owner_user_id = (SELECT owner_user_id FROM accounts WHERE id = ?) \
+                         )) \
+                       ) \
                        AND (item_id IS NULL OR item_id = ?)",
                 )
+                .bind(account_id)
                 .bind(account_id)
                 .bind(item_id.unwrap_or(""))
                 .fetch_all(p)
                 .await?;
                 rows.into_iter()
                     .map(|r| {
-                        Ok(KnowledgeSnippet {
+                        Ok::<KnowledgeSnippet, ResponderError>(KnowledgeSnippet {
                             id: r.try_get("id")?,
                             account_id: r.try_get("account_id")?,
                             item_id: r.try_get("item_id")?,
@@ -578,14 +609,20 @@ impl ResponderRepo {
                             enabled: r.try_get("enabled")?,
                         })
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, _>>()?
             }
             DbPool::Postgres(p) => {
                 let rows = sqlx::query(
                     "SELECT id, account_id, item_id, title, content, keywords, enabled \
                      FROM knowledge_snippets \
                      WHERE enabled = TRUE \
-                       AND (account_id IS NULL OR account_id = $1) \
+                       AND ( \
+                         account_id = $1 \
+                         OR (account_id IS NULL AND ( \
+                           owner_user_id IS NULL \
+                           OR owner_user_id = (SELECT owner_user_id FROM accounts WHERE id = $1) \
+                         )) \
+                       ) \
                        AND (item_id IS NULL OR item_id = $2)",
                 )
                 .bind(account_id)
@@ -594,7 +631,7 @@ impl ResponderRepo {
                 .await?;
                 rows.into_iter()
                     .map(|r| {
-                        Ok(KnowledgeSnippet {
+                        Ok::<KnowledgeSnippet, ResponderError>(KnowledgeSnippet {
                             id: r.try_get("id")?,
                             account_id: r.try_get("account_id")?,
                             item_id: r.try_get("item_id")?,
@@ -604,9 +641,13 @@ impl ResponderRepo {
                             enabled: r.try_get("enabled")?,
                         })
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, _>>()?
             }
+        };
+        if item_id.is_none() {
+            snippets.retain(|s| s.item_id.is_none());
         }
+        Ok(snippets)
     }
 
     pub async fn get_item_context(

@@ -1,12 +1,10 @@
 //! 按账号隔离的网络出口：HTTP 客户端构建、经代理的 TCP 建连（直连 / HTTP CONNECT / SOCKS5）、
 //! WebSocket 握手。每个账号持有独立的 reqwest::Client 与 Cookie Jar，互不共享连接池。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use reqwest::cookie::Jar;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -19,18 +17,18 @@ use crate::error::ProtocolError;
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// 构建账号专属 HTTP 客户端。
+/// 构建账号专属 HTTP 客户端（Cookie 统一由上层显式管理，避免 reqwest CookieJar 产生重复 Cookie 头）。
 pub fn build_http_client(
     proxy: &ProxyConfig,
-    jar: Arc<Jar>,
     user_agent: &str,
     timeout: Duration,
 ) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
-        .cookie_provider(jar)
         .user_agent(user_agent)
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .pool_idle_timeout(Duration::from_secs(25))
+        .tcp_keepalive(Duration::from_secs(20))
         .pool_max_idle_per_host(2)
         .gzip(true);
     match proxy.to_url() {
@@ -39,8 +37,13 @@ pub fn build_http_client(
                 .map_err(|e| ProtocolError::Config(format!("invalid proxy: {}", redact_err(&e))))?;
             builder = builder.proxy(p);
         }
-        // 显式禁用系统代理，确保"直连"账号不会意外走环境变量中的代理。
-        None => builder = builder.no_proxy(),
+        // 显式禁用系统代理，并在直连模式下绑定 IPv4 本地源地址（0.0.0.0），
+        // 避免容器无 IPv6 出口时命中 h5api.m.goofish.com 的 AAAA 记录导致偶发连接超时。
+        None => {
+            builder = builder
+                .no_proxy()
+                .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        }
     }
     builder
         .build()
@@ -49,6 +52,39 @@ pub fn build_http_client(
 
 fn redact_err(e: &reqwest::Error) -> String {
     xh_domain::redact::redact(&e.to_string()).into_owned()
+}
+
+/// 直连模式优先尝试 IPv4，无可用 IPv4 时再回退 IPv6（兼容无 IPv6 路由的容器网络）。
+async fn connect_direct_prefer_ipv4(host: &str, port: u16) -> Result<TcpStream, ProtocolError> {
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| ProtocolError::Network(format!("resolve {host}:{port}: {e}")))?;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv4() {
+            v4.push(addr);
+        } else {
+            v6.push(addr);
+        }
+    }
+    v4.extend(v6);
+    if v4.is_empty() {
+        return Err(ProtocolError::Network(format!(
+            "resolve {host}:{port}: empty address list"
+        )));
+    }
+    let mut last_err = None;
+    for addr in v4 {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some((addr, e)),
+        }
+    }
+    let (addr, e) = last_err.expect("non-empty addrs");
+    Err(ProtocolError::Network(format!(
+        "connect {host}:{port} ({addr}): {e}"
+    )))
 }
 
 /// 经账号代理建立到 `host:port` 的 TCP 连接。
@@ -60,9 +96,7 @@ pub async fn connect_tcp(
 ) -> Result<TcpStream, ProtocolError> {
     let fut = async {
         match proxy.kind {
-            ProxyKind::Direct => TcpStream::connect((host, port))
-                .await
-                .map_err(|e| ProtocolError::Network(format!("connect {host}:{port}: {e}"))),
+            ProxyKind::Direct => connect_direct_prefer_ipv4(host, port).await,
             ProxyKind::Socks5 => {
                 let proxy_addr = (proxy.host.as_str(), proxy.port);
                 let target = (host, port);
@@ -231,10 +265,9 @@ mod tests {
 
     #[test]
     fn http_client_builds_with_each_proxy_kind() {
-        let jar = Arc::new(Jar::default());
         for p in ["direct", "http://1.2.3.4:8080", "socks5://u:p@1.2.3.4:1080"] {
             let proxy = ProxyConfig::parse(p).unwrap();
-            build_http_client(&proxy, jar.clone(), "ua", Duration::from_secs(5)).unwrap();
+            build_http_client(&proxy, "ua", Duration::from_secs(5)).unwrap();
         }
     }
 }

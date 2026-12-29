@@ -1,4 +1,6 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
-# 优先推荐使用 patchright，亦可直接使用 playwright：
+httpx[socks]>=0.27.0
+qrcode[pil]>=7.4.2
+# 兜底浏览器续期使用 playwright（扫码已升级为闲鱼官方 Passport API 直连）
 playwright>=1.49.0

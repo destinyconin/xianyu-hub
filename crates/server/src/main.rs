@@ -13,22 +13,25 @@ use xh_delivery::{
 use xh_domain::crypto::Crypto;
 use xh_domain::secret::SecretString;
 use xh_notifier::{NotifierHub, NotifierHubConfig};
-use xh_protocol::mock::MockProtocolFactory;
 use xh_protocol::web::WebProtocolFactory;
-use xh_protocol::RouterProtocolFactory;
 use xh_responder::{LlmClientConfig, ResponderConfig, ResponderEngine, ResponderRepo};
 use xh_session_keeper::manual::ManualCookieRefresher;
 use xh_session_keeper::sidecar::{HttpSidecarRefresher, SidecarClientConfig};
 use xh_session_keeper::SessionRefresher;
-use xh_storage::DbPool;
+use xh_storage::{DatabaseConfig, DbPool};
 use xh_supervisor::{AccountRepo, AccountSupervisor, SupervisorConfig};
 use xianyu_hub::api;
+use xianyu_hub::api::auth::ensure_bootstrap_admin;
 use xianyu_hub::api::state::AppState;
 use xianyu_hub::config::AppConfig;
+use xianyu_hub::desktop::{
+    acquire_desktop_instance_lock, launch_desktop_window, probe_existing_desktop_instance,
+    DesktopEnvManager, DesktopPaths, DynamicSessionRefresher, RemoteAuthClient,
+};
 use xianyu_hub::logging;
 
 #[derive(Debug, Parser)]
-#[command(name = "xianyu-hub", version, about = "闲鱼多账号自动化管理工具")]
+#[command(name = "xianyu-hub", version, about = "闲鱼多账号自动化可视化管理平台")]
 struct Cli {
     /// 配置文件路径（默认读取当前目录 config.toml，如存在）
     #[arg(short, long, global = true)]
@@ -40,8 +43,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// 启动主服务（默认子命令）
+    /// 启动中心服务端模式（VPS/Docker 部署）
     Serve,
+    /// 启动桌面本地安装版模式（数据保存在本机，仅注册/登录连接中心认证服务器）
+    Desktop {
+        /// 中心注册认证服务器地址（默认 https://yubot.xxbot.org）
+        #[arg(long)]
+        auth_server: Option<String>,
+        /// 本机数据与运行环境根目录（留空默认 %LOCALAPPDATA%\XianyuHub）
+        #[arg(long)]
+        data_dir: Option<String>,
+        /// 本地监听端口（仅绑定 127.0.0.1，默认 18080，冲突时自动顺延）
+        #[arg(long)]
+        port: Option<u16>,
+        /// 启动后不自动打开桌面应用窗口
+        #[arg(long, default_value_t = false)]
+        no_browser: bool,
+    },
     /// 仅执行数据库迁移并退出
     Migrate,
     /// 校验配置与加密密钥后退出
@@ -53,22 +71,75 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cmd = cli.command.unwrap_or(Command::Serve);
+
+    let cmd = match cli.command {
+        Some(c) => c,
+        None => {
+            // 在 Windows 上若直接双击 xianyu-hub.exe（未配置服务端环境变量与 config.toml），
+            // 自动以桌面本地安装版模式启动，避免用户遇到缺少 MASTER_KEY 闪退。
+            if should_default_to_desktop(&cli.config) {
+                Command::Desktop {
+                    auth_server: None,
+                    data_dir: None,
+                    port: None,
+                    no_browser: false,
+                }
+            } else {
+                Command::Serve
+            }
+        }
+    };
 
     if matches!(cmd, Command::GenerateKey) {
         println!("{}", Crypto::generate_master_key());
         return Ok(());
     }
 
-    let cfg = AppConfig::load(cli.config.as_deref())?;
+    let mut cfg = AppConfig::load(cli.config.as_deref())?;
+
+    if let Command::Desktop {
+        ref auth_server,
+        ref data_dir,
+        port,
+        no_browser,
+    } = cmd
+    {
+        cfg.desktop.enabled = true;
+        if let Some(url) = auth_server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.desktop.auth_server_url = url.to_owned();
+        }
+        if let Some(dir) = data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.desktop.data_dir = Some(dir.to_owned());
+        }
+        if let Some(p) = port {
+            cfg.server.bind_addr = format!("127.0.0.1:{p}");
+        } else if cfg.server.bind_addr == "127.0.0.1:8080" {
+            cfg.server.bind_addr = "127.0.0.1:18080".to_owned();
+        }
+        if no_browser {
+            cfg.desktop.auto_open_browser = false;
+        }
+        // 桌面版默认使用可读文本 info 日志，避免本地磁盘被 debug 日志快速写满
+        cfg.logging.json = false;
+        if std::env::var("RUST_LOG").is_err() && cfg.logging.filter == "info,xh_=debug,xianyu_hub=debug" {
+            cfg.logging.filter = "info,xh_=info,xianyu_hub=info".to_owned();
+        }
+        cfg.validate()?;
+    }
+
     logging::init(&cfg.logging);
 
     match cmd {
         Command::CheckConfig => {
-            let crypto = cfg.load_crypto()?;
+            let crypto = if cfg.desktop.enabled {
+                DesktopPaths::resolve(cfg.desktop.data_dir.as_deref()).load_or_create_crypto()?
+            } else {
+                cfg.load_crypto()?
+            };
             info!(
                 bind_addr = %cfg.server.bind_addr,
                 db_url = %cfg.database.url,
+                desktop_mode = cfg.desktop.enabled,
                 master_key_id = crypto.key_id(),
                 "configuration and master key validated"
             );
@@ -83,8 +154,33 @@ async fn main() -> Result<()> {
             pool.close().await;
             Ok(())
         }
+        Command::Serve if cfg.desktop.enabled => serve_desktop(cfg).await,
         Command::Serve => serve(cfg).await,
+        Command::Desktop { .. } => serve_desktop(cfg).await,
         Command::GenerateKey => unreachable!(),
+    }
+}
+
+fn should_default_to_desktop(config_arg: &Option<PathBuf>) -> bool {
+    if std::env::var("XIANYU_DESKTOP__ENABLED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let has_server_env = std::env::var("MASTER_KEY").is_ok()
+            || std::env::var("DATABASE_URL").is_ok()
+            || std::env::var("XIANYU_SERVER__BIND_ADDR").is_ok();
+        let has_config_file =
+            config_arg.is_some() || std::path::Path::new("config.toml").exists();
+        return !has_server_env && !has_config_file;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_arg;
+        false
     }
 }
 
@@ -93,8 +189,280 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     let pool = DbPool::connect(&cfg.database).await?;
     pool.health_check().await?;
 
-    // 1. 多渠道告警中枢
     let env_opt = |name: &str| std::env::var(name).ok().filter(|s| !s.trim().is_empty());
+
+    // 0. 首次启动引导管理员账号（users 表为空时自动创建）
+    let boot_admin_user = env_opt(&cfg.server.admin_username_env).unwrap_or_else(|| "admin".to_owned());
+    let boot_admin_pass = env_opt(&cfg.server.admin_password_env);
+    if let Some(pass) = boot_admin_pass.as_deref() {
+        match ensure_bootstrap_admin(&pool, &boot_admin_user, pass).await {
+            Ok(Some(id)) => {
+                info!(admin_id = id, username = %boot_admin_user, "bootstrapped initial admin user");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(anyhow::anyhow!("failed bootstrapping admin user: {e}"));
+            }
+        }
+    } else {
+        warn!(
+            env = %cfg.server.admin_password_env,
+            "ADMIN_PASSWORD is not set; if users table is empty, no initial admin will be created"
+        );
+    }
+
+    // 1. 多渠道告警中枢
+    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
+        build_core_services(&cfg, &pool, &crypto).await?;
+
+    let reconciler_cancel = CancellationToken::new();
+    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
+    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
+
+    // 7. 会话保活 / 真实闲鱼扫码登录适配器
+    let session_refresher: Arc<dyn SessionRefresher> = if cfg.sidecar.enabled {
+        let token = env_opt(&cfg.sidecar.auth_token_env).map(SecretString::new);
+        let sidecar = HttpSidecarRefresher::new(SidecarClientConfig {
+            base_url: cfg.sidecar.base_url.clone(),
+            auth_token: token,
+            timeout_ms: cfg.sidecar.timeout_ms,
+        })
+        .context("failed to build sidecar refresher")?;
+        info!(base_url = %cfg.sidecar.base_url, "sidecar session refresher enabled");
+        Arc::new(sidecar)
+    } else {
+        Arc::new(ManualCookieRefresher)
+    };
+
+    let admin_token = cfg.load_admin_token();
+
+    let state = AppState::new(
+        pool.clone(),
+        crypto,
+        delivery,
+        responder,
+        notifier,
+        supervisor.clone(),
+        reconciler,
+        session_refresher,
+        cfg.sidecar.enabled,
+        admin_token,
+        cfg.server.cookie_secure,
+        cfg.server.session_ttl_hours,
+    );
+    let app = api::build_router(state, &cfg.server);
+
+    let addr: SocketAddr = cfg
+        .server
+        .bind_addr
+        .parse()
+        .with_context(|| format!("invalid server.bind_addr: {}", cfg.server.bind_addr))?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed binding {addr}"))?;
+
+    info!(
+        %addr,
+        db_kind = ?pool.kind(),
+        started_accounts,
+        sidecar_enabled = cfg.sidecar.enabled,
+        "xianyu-hub production server listening"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("http server exited with error")?;
+
+    // 有序优雅停机
+    info!("shutdown signal received; stopping reconciler");
+    reconciler_cancel.cancel();
+    let _ = reconciler_handle.await;
+    let _ = housekeeping_handle.await;
+
+    info!("draining in-flight deliveries and closing account websockets");
+    supervisor.shutdown_all().await;
+
+    info!("closing database pool");
+    pool.close().await;
+    info!("graceful shutdown complete");
+    Ok(())
+}
+
+/// 桌面本地安装版主入口：
+/// - 全部业务数据（SQLite WAL + 本地主密钥）均落盘于本机目录；
+/// - 仅邀请码注册与账号认证经 HTTPS 接入中心服务器；
+/// - 严禁监听公网地址，强制绑定 `127.0.0.1` 并自动开启单实例检测与桌面窗口拉起。
+async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
+    let paths = DesktopPaths::resolve(cfg.desktop.data_dir.as_deref());
+    paths.ensure_dirs()?;
+
+    // 1. OS 级单实例独占锁：彻底消除快速双击启动多个桌面后端实例竞争同一 SQLite 的竞态
+    let Some(_instance_lock) = acquire_desktop_instance_lock(&paths)? else {
+        info!("another desktop instance holds the single-instance lock; waiting to open its window");
+        for _ in 0..15 {
+            if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
+                if cfg.desktop.auto_open_browser {
+                    launch_desktop_window(&existing_url, &paths.browser_profile_dir);
+                }
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        return Ok(());
+    };
+
+    // 2. 兜底检测：若已有健康实例在运行，直接唤起其窗口并退出
+    if let Some(existing_url) = probe_existing_desktop_instance(&paths).await {
+        info!(url = %existing_url, "detected existing desktop instance; opening window");
+        if cfg.desktop.auto_open_browser {
+            launch_desktop_window(&existing_url, &paths.browser_profile_dir);
+        }
+        return Ok(());
+    }
+
+    let crypto = paths.load_or_create_crypto()?;
+    let db_cfg = DatabaseConfig::sqlite_file(&paths.db_path);
+    let pool = DbPool::connect(&db_cfg).await?;
+    pool.health_check().await?;
+
+    // 桌面版通过本机 HTTP 回环访问，必须关闭 Cookie Secure 属性并清空跨域白名单
+    cfg.server.cookie_secure = false;
+    cfg.server.cors_origins.clear();
+
+    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
+        build_core_services(&cfg, &pool, &crypto).await?;
+
+    let reconciler_cancel = CancellationToken::new();
+    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
+    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
+
+    let auth_client = Arc::new(RemoteAuthClient::new(&cfg.desktop.auth_server_url)?);
+    let dynamic_refresher = Arc::new(DynamicSessionRefresher::new(
+        Arc::new(ManualCookieRefresher),
+        false,
+    ));
+    let desktop_shutdown = CancellationToken::new();
+    let desktop_env = Arc::new(DesktopEnvManager::new(
+        paths.clone(),
+        auth_client.clone(),
+        cfg.desktop.sidecar_port,
+        dynamic_refresher.clone(),
+        desktop_shutdown.clone(),
+    )?);
+
+    // 后台尝试自动拉起已安装的本地扫码 Sidecar（未安装时不阻断主界面启动）
+    let sidecar_boot_mgr = desktop_env.clone();
+    tokio::spawn(async move {
+        match sidecar_boot_mgr.try_start_sidecar().await {
+            Ok(true) => info!("auto-started local desktop QR sidecar"),
+            Ok(false) => info!("local QR sidecar dependencies not installed yet; available for one-click install in UI"),
+            Err(e) => warn!(error = %e, "auto-starting local QR sidecar failed"),
+        }
+    });
+
+    let state = AppState::new_with_dynamic_refresher(
+        pool.clone(),
+        crypto,
+        delivery,
+        responder,
+        notifier,
+        supervisor.clone(),
+        reconciler,
+        dynamic_refresher,
+        None,
+        false,
+        cfg.server.session_ttl_hours,
+    )
+    .with_desktop(auth_client.clone(), Some(desktop_env.clone()));
+
+    let app = api::build_router(state, &cfg.server);
+
+    // 强制绑定 127.0.0.1（支持端口冲突自动顺延）
+    let preferred_port = cfg
+        .server
+        .bind_addr
+        .parse::<SocketAddr>()
+        .map(|s| s.port())
+        .unwrap_or(18080);
+    let (listener, bound_addr) = bind_loopback_port(preferred_port).await?;
+    let local_url = format!("http://127.0.0.1:{}", bound_addr.port());
+
+    let _ = std::fs::write(&paths.port_file_path, bound_addr.port().to_string());
+
+    info!(
+        url = %local_url,
+        auth_server = %auth_client.base_url(),
+        data_dir = %paths.data_dir.display(),
+        started_accounts,
+        "xianyu-hub desktop local edition listening"
+    );
+
+    if cfg.desktop.auto_open_browser {
+        let open_url = local_url.clone();
+        let profile_dir = paths.browser_profile_dir.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            launch_desktop_window(&open_url, &profile_dir);
+        });
+    }
+
+    let shutdown_token = desktop_shutdown.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = shutdown_token.cancelled() => {}
+            }
+        })
+        .await
+        .context("desktop http server exited with error")?;
+
+    info!("desktop shutdown initiated; stopping local sidecar and background tasks");
+    desktop_env.stop_sidecar().await;
+    let _ = std::fs::remove_file(&paths.port_file_path);
+
+    reconciler_cancel.cancel();
+    let _ = reconciler_handle.await;
+    let _ = housekeeping_handle.await;
+
+    supervisor.shutdown_all().await;
+    pool.close().await;
+    info!("desktop graceful shutdown complete");
+    Ok(())
+}
+
+async fn bind_loopback_port(preferred: u16) -> Result<(TcpListener, SocketAddr)> {
+    let start = if preferred == 0 { 18080 } else { preferred };
+    for offset in 0..20u16 {
+        let port = start.saturating_add(offset);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(listener) = TcpListener::bind(addr).await {
+            let bound = listener.local_addr()?;
+            return Ok((listener, bound));
+        }
+    }
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .context("failed binding any 127.0.0.1 ephemeral port")?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
+}
+
+async fn build_core_services(
+    cfg: &AppConfig,
+    pool: &DbPool,
+    crypto: &Crypto,
+) -> Result<(
+    DeliveryEngine,
+    ResponderEngine,
+    NotifierHub,
+    AccountSupervisor,
+    DeliveryReconciler,
+    usize,
+)> {
+    let env_opt = |name: &str| std::env::var(name).ok().filter(|s| !s.trim().is_empty());
+
     let bark = env_opt(&cfg.notifier.bark_url_env);
     let feishu = env_opt(&cfg.notifier.feishu_webhook_env);
     let dingtalk = env_opt(&cfg.notifier.dingtalk_webhook_env);
@@ -114,7 +482,6 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     .with_db(pool.clone());
     info!(channels = ?notifier.channel_names(), "notifier hub initialized");
 
-    // 2. 自动卡密发货引擎
     let delivery_cfg = DeliveryEngineConfig {
         lease_ttl_ms: (cfg.delivery.lease_ttl_secs as i64) * 1_000,
         default_max_retries: i64::from(cfg.delivery.default_max_retries),
@@ -124,7 +491,6 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     let delivery = DeliveryEngine::new(DeliveryRepo::new(pool.clone(), crypto.clone()), delivery_cfg)
         .with_alert_sink(Arc::new(notifier.clone()));
 
-    // 3. 分层智能回复引擎（OpenAI 兼容 LLM + 轻量 RAG）
     let llm_api_key = env_opt(&cfg.llm.api_key_env).map(SecretString::new);
     let responder_cfg = ResponderConfig {
         llm: LlmClientConfig {
@@ -146,15 +512,8 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     let responder =
         ResponderEngine::new(ResponderRepo::new(pool.clone()), responder_cfg).with_delivery(delivery.clone());
 
-    // 4. 协议路由工厂（Web 骨架 + Mock 调试共存）
-    let mock_factory = MockProtocolFactory::new();
-    let web_factory = WebProtocolFactory::skeleton(cfg.protocol.clone());
-    let router_factory = Arc::new(RouterProtocolFactory::new(
-        Arc::new(web_factory),
-        Arc::new(mock_factory.clone()),
-    ));
+    let web_factory = Arc::new(WebProtocolFactory::goofish(cfg.protocol.clone()));
 
-    // 5. 多账号 Actor 监管中心
     let sup_cfg = SupervisorConfig {
         max_consecutive_errors: cfg.supervisor.max_consecutive_errors,
         reconnect_backoff: cfg.supervisor.reconnect_backoff.clone(),
@@ -163,7 +522,7 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     };
     let supervisor = AccountSupervisor::new(
         sup_cfg,
-        router_factory,
+        web_factory,
         AccountRepo::new(pool.clone(), crypto.clone()),
         delivery.clone(),
         responder.clone(),
@@ -171,7 +530,6 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     );
     let started_accounts = supervisor.load_and_start_all().await?;
 
-    // 6. 后台补偿轮询器（Reconciler）
     let reconciler = DeliveryReconciler::new(
         delivery.clone(),
         Arc::new(supervisor.clone()),
@@ -181,83 +539,15 @@ async fn serve(cfg: AppConfig) -> Result<()> {
             batch_size: 50,
         },
     );
-    let reconciler_cancel = CancellationToken::new();
-    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
 
-    // 7. 会话保活 / 扫码登录适配器
-    let session_refresher: Arc<dyn SessionRefresher> = if cfg.sidecar.enabled {
-        let token = env_opt(&cfg.sidecar.auth_token_env).map(SecretString::new);
-        let sidecar = HttpSidecarRefresher::new(SidecarClientConfig {
-            base_url: cfg.sidecar.base_url.clone(),
-            auth_token: token,
-            timeout_ms: cfg.sidecar.timeout_ms,
-        })
-        .context("failed to build sidecar refresher")?;
-        info!(base_url = %cfg.sidecar.base_url, "sidecar session refresher enabled");
-        Arc::new(sidecar)
-    } else {
-        Arc::new(ManualCookieRefresher)
-    };
-
-    let admin_token = cfg.load_admin_token();
-    if admin_token.is_none() {
-        warn!(
-            env = %cfg.server.admin_token_env,
-            "ADMIN_TOKEN is not set; admin API authentication is disabled (unsafe outside localhost)"
-        );
-    }
-
-    let state = AppState::new(
-        pool.clone(),
-        crypto,
+    Ok((
         delivery,
         responder,
         notifier,
-        supervisor.clone(),
+        supervisor,
         reconciler,
-        mock_factory,
-        session_refresher,
-        cfg.sidecar.enabled,
-        admin_token,
-    );
-    let app = api::build_router(state, &cfg.server);
-
-    let addr: SocketAddr = cfg
-        .server
-        .bind_addr
-        .parse()
-        .with_context(|| format!("invalid server.bind_addr: {}", cfg.server.bind_addr))?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed binding {addr}"))?;
-
-    info!(
-        %addr,
-        db_kind = ?pool.kind(),
         started_accounts,
-        "xianyu-hub server listening"
-    );
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("http server exited with error")?;
-
-    // =========================================================================
-    // 有序优雅停机：
-    // 1. HTTP 已停止接入 -> 2. 停止补偿轮询 -> 3. 等待在途发货并断连 WS -> 4. 关闭数据库连接池
-    // =========================================================================
-    info!("shutdown signal received; stopping reconciler");
-    reconciler_cancel.cancel();
-    let _ = reconciler_handle.await;
-
-    info!("draining in-flight deliveries and closing account websockets");
-    supervisor.shutdown_all().await;
-
-    info!("closing database pool");
-    pool.close().await;
-    info!("graceful shutdown complete");
-    Ok(())
+    ))
 }
 
 async fn shutdown_signal() {
@@ -281,4 +571,52 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
+}
+
+/// 定期清理过期 / 已注销超过 7 天的 `user_sessions`，避免长期运行产生无效会话堆积。
+fn spawn_db_housekeeping(pool: DbPool, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let period = std::time::Duration::from_secs(6 * 3600);
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let cutoff = xh_domain::time::now_ms() - 7 * 86_400_000;
+                    let res = match &pool {
+                        DbPool::Sqlite(p) => {
+                            sqlx::query(
+                                "DELETE FROM user_sessions \
+                                 WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+                            )
+                            .bind(cutoff)
+                            .bind(cutoff)
+                            .execute(p)
+                            .await
+                            .map(|r| r.rows_affected())
+                        }
+                        DbPool::Postgres(p) => {
+                            sqlx::query(
+                                "DELETE FROM user_sessions \
+                                 WHERE expires_at < $1 OR (revoked_at IS NOT NULL AND revoked_at < $2)",
+                            )
+                            .bind(cutoff)
+                            .bind(cutoff)
+                            .execute(p)
+                            .await
+                            .map(|r| r.rows_affected())
+                        }
+                    };
+                    match res {
+                        Ok(n) if n > 0 => info!(cleaned_sessions = n, "housekeeping purged stale user_sessions"),
+                        Ok(_) => {}
+                        Err(e) => warn!(error = %e, "housekeeping user_sessions cleanup failed"),
+                    }
+                }
+            }
+        }
+    })
 }

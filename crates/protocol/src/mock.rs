@@ -20,8 +20,9 @@ use xh_domain::time::{now_ms, TimestampMs};
 use crate::error::ProtocolError;
 use crate::traits::{AccountContext, EventStream, ProtocolFactory, XianyuProtocol};
 use crate::types::{
-    ChatMessage, ChatTarget, MessageContent, OrderDetail, OrderPaidEvent, OrderRefundedEvent,
-    ProtocolEvent, RemoteOrderStatus, RiskChallengeEvent, SendReceipt,
+    BuyerRatedEvent, ChatMessage, ChatTarget, MessageContent, OrderCompletedEvent, OrderDetail,
+    OrderPaidEvent, OrderRefundedEvent, PendingRateOrder, ProtocolEvent, RemoteOrderStatus,
+    RiskChallengeEvent, SendReceipt,
 };
 
 /// 可注入故障的操作类型。
@@ -35,6 +36,9 @@ pub enum MockOp {
     Polish,
     ListPending,
     UpdateCookie,
+    RateBuyer,
+    ListPendingRates,
+    RequestRedFlower,
 }
 
 /// 出站消息记录。
@@ -59,6 +63,9 @@ struct MockState {
     sent: Vec<SentMessage>,
     shipments: Vec<OrderId>,
     polished: Vec<ItemId>,
+    rated_orders: Vec<(OrderId, String)>,
+    pending_rates: Vec<PendingRateOrder>,
+    red_flowers: Vec<OrderId>,
     faults: HashMap<MockOp, VecDeque<ProtocolError>>,
     calls: HashMap<MockOp, u64>,
     connects: u64,
@@ -258,6 +265,50 @@ impl MockXianyuClient {
             order_id: order_id.clone(),
             reason: reason.map(str::to_owned),
         }))
+    }
+
+    pub fn simulate_buyer_rated(
+        &self,
+        order_id: Option<&OrderId>,
+        buyer_id: Option<&str>,
+        session_id: Option<&str>,
+        item_id: Option<&str>,
+    ) -> bool {
+        self.inject_event(ProtocolEvent::BuyerRated(BuyerRatedEvent {
+            order_id: order_id.cloned(),
+            buyer_id: buyer_id.map(BuyerId::new),
+            session_id: session_id.map(SessionId::new),
+            item_id: item_id.map(ItemId::new),
+            rated_at_ms: now_ms(),
+        }))
+    }
+
+    pub fn simulate_order_completed(
+        &self,
+        order_id: Option<&OrderId>,
+        buyer_id: Option<&str>,
+        session_id: Option<&str>,
+        item_id: Option<&str>,
+    ) -> bool {
+        self.inject_event(ProtocolEvent::OrderCompleted(OrderCompletedEvent {
+            order_id: order_id.cloned(),
+            buyer_id: buyer_id.map(BuyerId::new),
+            session_id: session_id.map(SessionId::new),
+            item_id: item_id.map(ItemId::new),
+            completed_at_ms: now_ms(),
+        }))
+    }
+
+    pub fn set_pending_rates(&self, list: Vec<PendingRateOrder>) {
+        self.state().pending_rates = list;
+    }
+
+    pub fn rated_orders(&self) -> Vec<(OrderId, String)> {
+        self.state().rated_orders.clone()
+    }
+
+    pub fn red_flowers(&self) -> Vec<OrderId> {
+        self.state().red_flowers.clone()
     }
 
     pub fn inject_token_expired(&self, detail: &str) -> bool {
@@ -460,6 +511,25 @@ impl XianyuProtocol for MockXianyuClient {
     async fn update_cookie(&self, cookie: SecretString) -> Result<(), ProtocolError> {
         self.simulate(MockOp::UpdateCookie).await?;
         self.state().cookie = Some(cookie);
+        Ok(())
+    }
+
+    async fn rate_buyer(&self, order_id: &OrderId, content: &str) -> Result<(), ProtocolError> {
+        self.simulate(MockOp::RateBuyer).await?;
+        let mut st = self.state();
+        st.rated_orders.push((order_id.clone(), content.to_owned()));
+        st.pending_rates.retain(|p| &p.order_id != order_id);
+        Ok(())
+    }
+
+    async fn list_pending_rates(&self) -> Result<Vec<PendingRateOrder>, ProtocolError> {
+        self.simulate(MockOp::ListPendingRates).await?;
+        Ok(self.state().pending_rates.clone())
+    }
+
+    async fn request_red_flower(&self, order_id: &OrderId) -> Result<(), ProtocolError> {
+        self.simulate(MockOp::RequestRedFlower).await?;
+        self.state().red_flowers.push(order_id.clone());
         Ok(())
     }
 }

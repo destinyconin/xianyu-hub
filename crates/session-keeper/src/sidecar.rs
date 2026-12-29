@@ -99,6 +99,13 @@ struct QrStartRequest {
 enum QrPollResponse {
     Pending,
     Scanned,
+    VerificationRequired {
+        #[serde(default)]
+        message: String,
+        qr_image_base64: Option<String>,
+        verify_url: Option<String>,
+        expires_at_ms: Option<TimestampMs>,
+    },
     Confirmed {
         cookie: String,
         xianyu_user_id: Option<String>,
@@ -106,6 +113,10 @@ enum QrPollResponse {
         expires_at_ms: Option<TimestampMs>,
     },
     Expired,
+    Failed {
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -199,7 +210,19 @@ impl SessionRefresher for HttpSidecarRefresher {
         Ok(match body {
             QrPollResponse::Pending => QrPollStatus::Pending,
             QrPollResponse::Scanned => QrPollStatus::Scanned,
+            QrPollResponse::VerificationRequired {
+                message,
+                qr_image_base64,
+                verify_url,
+                expires_at_ms,
+            } => QrPollStatus::VerificationRequired {
+                message,
+                qr_image_base64,
+                verify_url,
+                expires_at_ms,
+            },
             QrPollResponse::Expired => QrPollStatus::Expired,
+            QrPollResponse::Failed { reason } => QrPollStatus::Failed { reason },
             QrPollResponse::Confirmed {
                 cookie,
                 xianyu_user_id,
@@ -287,6 +310,32 @@ mod tests {
                 assert_eq!(out.cookie.expose(), "cookie2=new; unb=777");
                 assert_eq!(out.xianyu_user_id.unwrap().as_str(), "777");
                 assert_eq!(out.nick.as_deref(), Some("alice"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let base3 = serve_once(
+            "200 OK",
+            r#"{"status":"verification_required","message":"需要人脸验证","qr_image_base64":"FACEQR","expires_at_ms":123456}"#,
+            "sec",
+        )
+        .await;
+        let client3 = HttpSidecarRefresher::new(SidecarClientConfig {
+            base_url: base3,
+            auth_token: Some(SecretString::new("sec")),
+            timeout_ms: 5_000,
+        })
+        .unwrap();
+        match client3.poll_qr_login("tok1").await.unwrap() {
+            QrPollStatus::VerificationRequired {
+                message,
+                qr_image_base64,
+                expires_at_ms,
+                ..
+            } => {
+                assert_eq!(message, "需要人脸验证");
+                assert_eq!(qr_image_base64.as_deref(), Some("FACEQR"));
+                assert_eq!(expires_at_ms, Some(123456));
             }
             other => panic!("unexpected {other:?}"),
         }
