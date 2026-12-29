@@ -130,10 +130,23 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "Xianyu Hub v${{ steps.ver.outputs.version }}（Windows 本地安装版）"
-          generate_release_notes: true
-          files: |
-            dist/XianyuHub-Setup-v*.exe
-            dist/SHA256SUMS.txt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VER: ${{ steps.ver.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $setupExe = Join-Path $PWD "dist\XianyuHub-Setup-v$($env:APP_VER).exe"
+          $sumsFile = Join-Path $PWD "dist\SHA256SUMS.txt"
+          $ErrorActionPreference = "Continue"
+          gh release view $env:TAG_NAME *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release upload $env:TAG_NAME $setupExe $sumsFile --clobber
+          } else {
+            gh release create $env:TAG_NAME $setupExe $sumsFile `
+              --title "Xianyu Hub v$($env:APP_VER)（Windows 本地安装版 EXE）" `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
