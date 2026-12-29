@@ -71,6 +71,8 @@ pub struct WebXianyuClient {
     cfg: WebClientConfig,
     http: reqwest::Client,
     cookie_raw: RwLock<SecretString>,
+    /// 串行化单账号的静默续期请求，避免并发 MTOP 报错时重复打爆 passport 接口。
+    refresh_lock: Mutex<()>,
     signer: Arc<dyn SignProvider>,
     codec: Arc<dyn WsCodec>,
     ws: Mutex<Option<WsHandle>>,
@@ -117,6 +119,7 @@ impl WebXianyuClient {
             cfg,
             http,
             cookie_raw: RwLock::new(ctx.cookie.clone()),
+            refresh_lock: Mutex::new(()),
             signer,
             codec,
             ws: Mutex::new(None),
@@ -138,7 +141,25 @@ impl WebXianyuClient {
             .clone()
     }
 
+    /// 从 HTTP 响应的 `Set-Cookie` 中合并新 Cookie 到内存。
+    /// 若响应头 `s_status` 为 `STATUS_NOT_EXISTED/EXPIRED/INVALID`，仅合并 `_m_h5_tk` / `_m_h5_tk_enc`，
+    /// 防止未登录/失效响应下发的游客 `cookie2` 覆盖真实账号登录态。
     fn merge_set_cookies(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        let s_status = headers
+            .get("s_status")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let allow_session = !s_status.eq_ignore_ascii_case("STATUS_NOT_EXISTED")
+            && !s_status.eq_ignore_ascii_case("STATUS_EXPIRED")
+            && !s_status.eq_ignore_ascii_case("STATUS_INVALID");
+        self.merge_set_cookies_filtered(headers, allow_session)
+    }
+
+    fn merge_set_cookies_filtered(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        allow_session_cookies: bool,
+    ) -> bool {
         let mut updated = false;
         let current = self.current_cookie();
         let mut pairs: Vec<(String, String)> = current
@@ -164,6 +185,11 @@ impl WebXianyuClient {
             if k.is_empty() || v.is_empty() || v == "\"\"" {
                 continue;
             }
+            if !allow_session_cookies
+                && !matches!(k, "_m_h5_tk" | "_m_h5_tk_enc" | "m_h5_tk" | "m_h5_tk_enc")
+            {
+                continue;
+            }
             if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == k) {
                 if existing.1 != v {
                     existing.1 = v.to_owned();
@@ -187,8 +213,48 @@ impl WebXianyuClient {
         updated
     }
 
-    /// 尝试调用闲鱼官方 `silentHasLogin.do` 静默续期短期会话 Cookie。
+    /// 轻量探测并刷新 `_m_h5_tk` / `_m_h5_tk_enc`，仅合并 h5 token 绝不覆盖 `cookie2`。
+    async fn prime_h5_token(&self) -> bool {
+        let cookie = self.current_cookie();
+        if cookie.is_empty() {
+            return false;
+        }
+        let ts = now_ms().to_string();
+        let resp = self
+            .http
+            .post("https://h5api.m.goofish.com/h5/mtop.gaia.nodejs.gaia.idle.data.gw.v2.index.get/1.0/")
+            .query(&[
+                ("jsv", "2.7.2"),
+                ("appKey", self.cfg.endpoints.mtop_app_key.as_str()),
+                ("t", ts.as_str()),
+                ("sign", "00000000000000000000000000000000"),
+                ("v", "1.0"),
+                ("type", "originaljson"),
+                ("accountSite", "xianyu"),
+                ("dataType", "json"),
+                ("api", "mtop.gaia.nodejs.gaia.idle.data.gw.v2.index.get"),
+                ("sessionOption", "AutoLoginOnly"),
+            ])
+            .header("Origin", &self.cfg.endpoints.origin)
+            .header(
+                "Referer",
+                format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/')),
+            )
+            .header("Cookie", cookie.expose())
+            .form(&[("data", "{}")])
+            .send()
+            .await;
+        match resp {
+            Ok(r) => self.merge_set_cookies_filtered(r.headers(), false),
+            Err(_) => false,
+        }
+    }
+
+    /// 尝试调用闲鱼官方 `silentHasLogin.do` 静默续期短期会话 Cookie，并同步刷新 `_m_h5_tk`。
+    /// 必须先校验 `s_status` 与响应体 `content.data` 确认登录态真实有效，再合并 `Set-Cookie`，
+    /// 绝不将未登录响应下发的游客 `cookie2`（`resultCode=100` / `s_status=STATUS_NOT_EXISTED`）写入账号凭据。
     async fn silent_has_login_refresh(&self) -> bool {
+        let _guard = self.refresh_lock.lock().await;
         let cookie = self.current_cookie();
         if cookie.is_empty() {
             return false;
@@ -215,33 +281,50 @@ impl WebXianyuClient {
             .send()
             .await;
 
-        match resp {
+        let ok = match resp {
             Ok(r) => {
-                let refreshed = self.merge_set_cookies(r.headers());
-                let ok_status = r.status().is_success() || r.status().is_redirection();
-                let body_ok = r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("content")?.get("success")?.as_bool())
-                    .unwrap_or(false);
-                debug!(
-                    account_id = %self.account_id,
-                    refreshed,
-                    ok_status,
-                    body_ok,
-                    "silentHasLogin.do attempted"
-                );
-                refreshed || (ok_status && body_ok)
+                let status = r.status();
+                let resp_headers = r.headers().clone();
+                let body = r.json::<Value>().await.ok();
+                let authenticated =
+                    is_silent_has_login_authenticated(status, &resp_headers, body.as_ref());
+                if authenticated {
+                    let refreshed = self.merge_set_cookies_filtered(&resp_headers, true);
+                    debug!(
+                        account_id = %self.account_id,
+                        refreshed,
+                        status = %status,
+                        "silentHasLogin.do authenticated and cookies merged"
+                    );
+                    true
+                } else {
+                    debug!(
+                        account_id = %self.account_id,
+                        status = %status,
+                        s_status = resp_headers
+                            .get("s_status")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                        "silentHasLogin.do rejected (expired/guest session); discarded guest Set-Cookie"
+                    );
+                    false
+                }
             }
             Err(e) => {
                 debug!(account_id = %self.account_id, error = %e, "silentHasLogin.do failed");
                 false
             }
+        };
+        if ok {
+            let _ = self.prime_h5_token().await;
         }
+        ok
     }
 
-    /// 通用 mtop HTTP 调用管线（遇到 `_m_h5_tk` 过期或首次缺失时自动合并 Set-Cookie 重试一次）。
+    /// 通用 mtop HTTP 调用管线：
+    /// - 遇到 `_m_h5_tk` 过期或首次缺失时自动合并 Set-Cookie 重试；
+    /// - 遇到短期 `FAIL_SYS_SESSION_EXPIRED`（Session过期）时先自动执行 `silentHasLogin.do` 静默续期再透明重试，
+    ///   显著降低闲鱼 1 小时短期会话轮换引发的误风控熔断。
     async fn call_mtop(&self, api: &MtopApi, data: &Value) -> Result<Value, ProtocolError> {
         self.call_mtop_with_opts(api, data, None, None, &[], &[]).await
     }
@@ -267,7 +350,8 @@ impl WebXianyuClient {
         let default_referer = format!("{}/", origin.trim_end_matches('/'));
         let referer = referer_override.unwrap_or(&default_referer);
 
-        for attempt in 0..2 {
+        let mut tried_session_refresh = false;
+        for attempt in 0..3 {
             let ts = now_ms();
             let cookie = self.current_cookie();
             let sign_ctx = SignContext {
@@ -332,13 +416,25 @@ impl WebXianyuClient {
             match parse::unwrap_mtop_envelope(&body) {
                 Ok(val) => return Ok(val.clone()),
                 Err(ProtocolError::Rejected { ref code, ref message })
-                    if attempt == 0
+                    if attempt < 2
                         && refreshed
                         && (code.starts_with("FAIL_SYS_TOKEN")
                             || message.contains("h5 token refresh required")) =>
                 {
                     debug!(account_id = %self.account_id, api = %api.name, "h5 token refreshed from Set-Cookie, retrying mtop call");
                     continue;
+                }
+                Err(ProtocolError::TokenExpired(_))
+                    if !tried_session_refresh && attempt < 2 =>
+                {
+                    tried_session_refresh = true;
+                    if self.silent_has_login_refresh().await {
+                        debug!(account_id = %self.account_id, api = %api.name, "session refreshed via silentHasLogin.do, retrying mtop call");
+                        continue;
+                    }
+                    return Err(ProtocolError::TokenExpired(
+                        "登录会话已过期（silentHasLogin 静默续期未通过）".into(),
+                    ));
                 }
                 Err(e) => return Err(e),
             }
@@ -425,7 +521,7 @@ impl XianyuProtocol for WebXianyuClient {
                 "appKey": self.cfg.endpoints.ws_app_key,
                 "deviceId": self.device_id,
             });
-            let data = match self
+            let data = self
                 .call_mtop_with_opts(
                     &self.cfg.endpoints.api_ws_token,
                     &token_payload,
@@ -434,29 +530,7 @@ impl XianyuProtocol for WebXianyuClient {
                     &[("spm_cnt", "a21ybx.im.0.0")],
                     &[],
                 )
-                .await
-            {
-                Ok(d) => d,
-                Err(ProtocolError::TokenExpired(_)) => {
-                    // 会话短期失效时先尝试官方 silentHasLogin.do 静默续期再重试一次
-                    if self.silent_has_login_refresh().await {
-                        self.call_mtop_with_opts(
-                            &self.cfg.endpoints.api_ws_token,
-                            &token_payload,
-                            None,
-                            None,
-                            &[("spm_cnt", "a21ybx.im.0.0")],
-                            &[],
-                        )
-                        .await?
-                    } else {
-                        return Err(ProtocolError::TokenExpired(
-                            "登录会话已失效，静默续期未通过，请重新扫码更新 Cookie".into(),
-                        ));
-                    }
-                }
-                Err(e) => return Err(e),
-            };
+                .await?;
             Some(parse::parse_ws_access_token(&data)?)
         } else {
             None
@@ -841,7 +915,9 @@ impl XianyuProtocol for WebXianyuClient {
     }
 
     async fn keepalive_cookie(&self) -> Result<Option<SecretString>, ProtocolError> {
-        let _ = self.silent_has_login_refresh().await;
+        if !self.silent_has_login_refresh().await {
+            return Ok(None);
+        }
         let c = WebXianyuClient::current_cookie(self);
         if c.is_empty() {
             Ok(None)
@@ -1005,9 +1081,145 @@ fn is_already_red_flower_rejection(code: &str, message: &str) -> bool {
         || message.contains("不可重复")
 }
 
+/// 严格判断 `passport.goofish.com/newlogin/silentHasLogin.do` 响应是否为真实有效登录态。
+/// 闲鱼未登录/会话失效时同样返回 HTTP 200 + `content.success=true`，但响应头 `s_status=STATUS_NOT_EXISTED`
+/// 且 `content.data.resultCode=100`（`您的登录态已失效，请重新登录`），同时下发游客 `cookie2`。
+fn is_silent_has_login_authenticated(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&Value>,
+) -> bool {
+    if !(status.is_success() || status.is_redirection()) {
+        return false;
+    }
+    let s_status = headers
+        .get("s_status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if s_status.eq_ignore_ascii_case("STATUS_NOT_EXISTED")
+        || s_status.eq_ignore_ascii_case("STATUS_EXPIRED")
+        || s_status.eq_ignore_ascii_case("STATUS_INVALID")
+    {
+        return false;
+    }
+    let Some(body) = body else {
+        return status.is_redirection() && s_status.eq_ignore_ascii_case("STATUS_OK");
+    };
+    let Some(content) = body.get("content") else {
+        return false;
+    };
+    if content.get("success").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(data) = content.get("data") else {
+        return false;
+    };
+    if data.get("hasLogin").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let result_code = data.get("resultCode").and_then(Value::as_i64);
+    if result_code == Some(100) {
+        return false;
+    }
+    if let Some(title_msg) = data.get("titleMsg").and_then(Value::as_str) {
+        if title_msg.contains("失效")
+            || title_msg.contains("重新登录")
+            || title_msg.contains("过期")
+            || title_msg.contains("未登录")
+        {
+            return false;
+        }
+    }
+
+    data.get("hasLogin").and_then(Value::as_bool) == Some(true)
+        || data
+            .get("asyncUrls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || data
+            .get("redirectUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || data
+            .get("st")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || matches!(result_code, Some(0 | 200 | 20000))
+        || s_status.eq_ignore_ascii_case("STATUS_OK")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_has_login_rejects_guest_result_code_100_and_preserves_cookie() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("s_status", "STATUS_NOT_EXISTED".parse().unwrap());
+        headers.insert(
+            reqwest::header::SET_COOKIE,
+            "cookie2=GUEST_COOKIE_POISON; Domain=.goofish.com; Path=/".parse().unwrap(),
+        );
+        let expired_body = json!({
+            "content": {
+                "data": {
+                    "titleMsg": "您的登录态已失效，请重新登录",
+                    "sdkSilent": "1798628407195",
+                    "resultCode": 100,
+                    "changeView": "default"
+                },
+                "status": 0,
+                "success": true
+            },
+            "hasError": false
+        });
+        assert!(!is_silent_has_login_authenticated(
+            reqwest::StatusCode::OK,
+            &headers,
+            Some(&expired_body)
+        ));
+
+        // 校验 merge_set_cookies 在 s_status=STATUS_NOT_EXISTED 时绝不覆盖真实 cookie2
+        let factory = WebProtocolFactory::goofish(WebClientConfig::default());
+        let mut ctx = AccountContext::new(AccountId(9), "acc9");
+        ctx.cookie = SecretString::new("unb=12345; cookie2=REAL_USER_COOKIE");
+        let client = WebXianyuClient::new(
+            &ctx,
+            WebClientConfig::default(),
+            factory.signer.clone(),
+            factory.codec.clone(),
+        )
+        .unwrap();
+        let mut mixed_headers = headers.clone();
+        mixed_headers.append(
+            reqwest::header::SET_COOKIE,
+            "_m_h5_tk=fresh_12345; Domain=.goofish.com; Path=/".parse().unwrap(),
+        );
+        client.merge_set_cookies(&mixed_headers);
+        let after = client.current_cookie();
+        assert!(after.expose().contains("cookie2=REAL_USER_COOKIE"));
+        assert!(!after.expose().contains("GUEST_COOKIE_POISON"));
+        assert!(after.expose().contains("_m_h5_tk=fresh_12345"));
+
+        // 有效登录态应通过校验
+        let mut ok_headers = reqwest::header::HeaderMap::new();
+        ok_headers.insert("s_status", "STATUS_OK".parse().unwrap());
+        let ok_body = json!({
+            "content": {
+                "data": {
+                    "hasLogin": true,
+                    "resultCode": 0
+                },
+                "status": 0,
+                "success": true
+            }
+        });
+        assert!(is_silent_has_login_authenticated(
+            reqwest::StatusCode::OK,
+            &ok_headers,
+            Some(&ok_body)
+        ));
+    }
 
     #[tokio::test]
     async fn skeleton_fails_fast_without_network_calls() {

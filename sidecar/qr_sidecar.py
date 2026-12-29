@@ -1015,18 +1015,40 @@ async def _try_http_refresh(cookie_raw: str, proxy_url: str | None, user_agent: 
             timeout=_HTTP_TIMEOUT, follow_redirects=False, proxy=proxy_url, cookies=cookies
         ) as client:
             resp = await client.post(API_SILENT_HAS_LOGIN, params=params, headers=headers)
+            s_status = (resp.headers.get("s_status") or "").strip().upper()
+            if s_status in ("STATUS_NOT_EXISTED", "STATUS_EXPIRED", "STATUS_INVALID"):
+                return None
+            if resp.status_code not in (200, 302, 303):
+                return None
+            body = resp.json() if resp.text else {}
+            content = body.get("content") if isinstance(body, dict) else None
+            data = content.get("data") if isinstance(content, dict) else None
+            if not isinstance(content, dict) or content.get("success") is not True or not isinstance(data, dict):
+                return None
+            if data.get("hasLogin") is False or data.get("resultCode") == 100:
+                return None
+            title_msg = str(data.get("titleMsg") or "")
+            if any(k in title_msg for k in ("失效", "重新登录", "过期", "未登录")):
+                return None
+            has_positive = (
+                data.get("hasLogin") is True
+                or bool(data.get("asyncUrls"))
+                or bool(data.get("redirectUrl"))
+                or bool(data.get("st"))
+                or data.get("resultCode") in (0, 200, 20000)
+                or s_status == "STATUS_OK"
+            )
+            if not has_positive:
+                return None
+            # 确认登录态真实有效后才合并 Set-Cookie，防止游客 cookie2 覆盖真实账号 Cookie
             _merge_httpx_cookies(cookies, resp, client)
-            if resp.status_code in (200, 302, 303):
-                body = resp.json() if resp.text else {}
-                content = body.get("content") if isinstance(body, dict) else None
-                if isinstance(content, dict) and content.get("success") is True:
-                    try:
-                        await _prime_mh5tk(cookies, proxy_url)
-                    except Exception:
-                        pass
-                    uid, nick = _extract_uid_and_nick(cookies)
-                    if cookies.get("unb") and cookies.get("cookie2"):
-                        return _marshal_cookies(cookies), uid, nick
+            try:
+                await _prime_mh5tk(cookies, proxy_url)
+            except Exception:
+                pass
+            uid, nick = _extract_uid_and_nick(cookies)
+            if cookies.get("unb") and cookies.get("cookie2"):
+                return _marshal_cookies(cookies), uid, nick
     except Exception as exc:
         logger.debug("lightweight HTTP silentHasLogin refresh fallback: %s", exc)
     return None
@@ -1078,11 +1100,57 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
         if parsed_cookies:
             await ctx.add_cookies(parsed_cookies)
         page = await ctx.new_page()
-        await page.goto(GOOFISH_URL, wait_until="domcontentloaded", timeout=25_000)
-        await page.wait_for_timeout(2000)
+        im_url = GOOFISH_URL.rstrip("/") + "/im"
+        await page.goto(im_url, wait_until="domcontentloaded", timeout=25_000)
+        await page.wait_for_timeout(3000)
         cookie_str, uid, nick = _extract_user_info_playwright(await ctx.cookies())
         if not cookie_str or not uid:
             raise HTTPException(status_code=401, detail="cookie expired")
+        # 实测续期后的 Cookie 是否真正通过闲鱼 loginuser.get 鉴权，防止返回假活的失效 Cookie
+        kv = _parse_cookie_str(cookie_str)
+        try:
+            await _prime_mh5tk(kv, httpx_proxy)
+            mh5tk = kv.get("_m_h5_tk") or ""
+            token = mh5tk.split("_", 1)[0] if "_" in mh5tk else ""
+            t = str(int(time.time() * 1000))
+            data_str = "{}"
+            sign = hashlib.md5(f"{token}&{t}&{MTOP_APP_KEY}&{data_str}".encode()).hexdigest()
+            params = {
+                "jsv": "2.7.2",
+                "appKey": MTOP_APP_KEY,
+                "t": t,
+                "sign": sign,
+                "v": "1.0",
+                "type": "originaljson",
+                "accountSite": "xianyu",
+                "dataType": "json",
+                "timeout": "15000",
+                "api": "mtop.taobao.idlemessage.pc.loginuser.get",
+                "sessionOption": "AutoLoginOnly",
+            }
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT, follow_redirects=True, proxy=httpx_proxy, cookies=kv
+            ) as client:
+                chk = await client.post(
+                    API_LOGIN_USER,
+                    params=params,
+                    data={"data": data_str},
+                    headers=_mtop_headers(),
+                )
+                _merge_httpx_cookies(kv, chk, client)
+                body = chk.json() if chk.text else {}
+                ret_list = body.get("ret") if isinstance(body, dict) else None
+                ret_str = " ".join(str(x) for x in ret_list) if isinstance(ret_list, list) else ""
+                if "FAIL_SYS_SESSION_EXPIRED" in ret_str or "NOT_LOGIN" in ret_str:
+                    raise HTTPException(status_code=401, detail="cookie expired")
+                data = body.get("data") if isinstance(body, dict) else None
+                if isinstance(data, dict) and data.get("userNick") and not nick:
+                    nick = str(data["userNick"])
+            cookie_str = _marshal_cookies(kv)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.debug("post-playwright session verify skipped: %s", exc)
         logger.info("Session refreshed via Playwright fallback account_id=%d uid=%s", req.account_id, uid)
         return {
             "cookie": cookie_str,

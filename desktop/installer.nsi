@@ -72,14 +72,14 @@ Section "主程序与本地运行组件（必选）" SecCore
   Sleep 500
 
   SetOutPath "$INSTDIR"
-  File "${DIST_BIN_DIR}/${APP_CORE_EXE}"
-  File "${DIST_BIN_DIR}/${APP_EXE}"
+  File "${DIST_BIN_DIR}\${APP_CORE_EXE}"
+  File "${DIST_BIN_DIR}\${APP_EXE}"
   File "app.ico"
   File /oname=使用说明.txt "README-Windows.txt"
 
   SetOutPath "$INSTDIR\sidecar"
-  File "../sidecar/qr_sidecar.py"
-  File "../sidecar/requirements.txt"
+  File "..\sidecar\qr_sidecar.py"
+  File "..\sidecar\requirements.txt"
 
   ; 重置工作目录到安装根目录，确保桌面与开始菜单快捷方式的「起始位置」正确
   SetOutPath "$INSTDIR"

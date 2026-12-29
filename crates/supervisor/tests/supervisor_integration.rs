@@ -1,23 +1,27 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tempfile::TempDir;
 use xh_delivery::{
     AccountProtocolResolver, DeliveryEngine, DeliveryEngineConfig, DeliveryReconciler,
     DeliveryRepo, ReconcilerConfig, UpsertBindingInput,
 };
-use xh_domain::account::{AccountStatus, RiskKind};
+use xh_domain::account::{AccountStatus, ProxyConfig, RiskKind};
 use xh_domain::alert::{AlertCategory, AlertLevel};
 use xh_domain::backoff::BackoffPolicy;
 use xh_domain::crypto::{aad, Crypto};
 use xh_domain::delivery::{DeliverySourceType, DeliveryStatus};
 use xh_domain::ids::{AccountId, OrderId};
 use xh_domain::reply::{MatchType, ReplyLayer};
+use xh_domain::secret::SecretString;
 use xh_domain::time::now_ms;
 use xh_notifier::{NotifierHub, NotifierHubConfig, RecordingChannel};
 use xh_protocol::mock::{sample_order, MockOp, MockProtocolFactory};
-use xh_protocol::{ChatTarget, ProtocolError};
+use xh_protocol::{AccountContext, ChatTarget, ProtocolError};
 use xh_responder::{CreateRuleInput, ResponderConfig, ResponderEngine, ResponderRepo};
+use xh_session_keeper::{QrCodeChallenge, QrPollStatus, RefreshOutcome, SessionError, SessionRefresher};
 use xh_storage::{DatabaseConfig, DbPool};
 use xh_supervisor::{AccountRepo, AccountSupervisor, SupervisorConfig};
 
@@ -612,6 +616,135 @@ async fn session_fallback_item_toggle_self_echo_auto_rate_and_red_flower() {
     );
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(mock.rated_orders().len(), 1, "auto rate must be strictly idempotent");
+
+    h.supervisor.shutdown_all().await;
+}
+
+struct StubSidecarRefresher {
+    succeed: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl StubSidecarRefresher {
+    fn new(succeed: bool) -> Self {
+        Self {
+            succeed: AtomicBool::new(succeed),
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionRefresher for StubSidecarRefresher {
+    fn kind(&self) -> &'static str {
+        "stub_sidecar"
+    }
+
+    async fn refresh_cookie(&self, _ctx: &AccountContext) -> Result<RefreshOutcome, SessionError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.succeed.load(Ordering::SeqCst) {
+            Ok(RefreshOutcome {
+                cookie: SecretString::new(format!("cookie2=refreshed-{n}; unb=100")),
+                xianyu_user_id: None,
+                nick: None,
+                expires_at_ms: None,
+            })
+        } else {
+            Err(SessionError::SidecarRejected {
+                status: 401,
+                message: "cookie expired".into(),
+            })
+        }
+    }
+
+    async fn start_qr_login(
+        &self,
+        _account_id: AccountId,
+        _proxy: &ProxyConfig,
+    ) -> Result<QrCodeChallenge, SessionError> {
+        Err(SessionError::Unsupported("stub_sidecar"))
+    }
+
+    async fn poll_qr_login(&self, _session_token: &str) -> Result<QrPollStatus, SessionError> {
+        Err(SessionError::Unsupported("stub_sidecar"))
+    }
+}
+
+/// 验证登录态过期（Session过期）两级无感自动续期与防循环熔断：
+/// 1. 首次 TokenExpired -> 自动调用注入的 Sidecar 续期，持久化新 Cookie 并自动恢复在线，不触发 RiskPaused / 误告警；
+/// 2. 10 分钟冷却期内若再次失效 -> 直接升级为 RiskPaused 并推送 Critical 告警，防止死循环；
+/// 3. 人工恢复启动后若续期失败（401） -> 立即升级为 RiskPaused。
+#[tokio::test]
+async fn cookie_expired_auto_recovers_via_sidecar_and_escalates_on_cooldown_or_failure() {
+    let mut h = Harness::new(5).await;
+    let refresher = Arc::new(StubSidecarRefresher::new(true));
+    h.supervisor = h.supervisor.with_session_refresher(refresher.clone());
+
+    let acc = h.insert_account("续期测试号", None, (0, 0), (0, 0), 60).await;
+    h.supervisor.load_and_start_all().await.unwrap();
+    h.wait_status(acc, AccountStatus::Online).await;
+
+    let mock = h.factory.existing(acc).unwrap();
+    let initial_connects = mock.connect_count();
+
+    // 1. 首次 Session过期 -> 自动走 Sidecar 无感续期并重新上线，绝不进入 RiskPaused
+    assert!(mock.inject_token_expired("login session expired: Session过期"));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if mock.connect_count() > initial_connects
+            && h.supervisor
+                .snapshot(acc)
+                .is_some_and(|s| s.status == AccountStatus::Online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.supervisor.snapshot(acc).unwrap().status,
+        AccountStatus::Online
+    );
+    assert_eq!(
+        mock.current_cookie().unwrap().expose(),
+        "cookie2=refreshed-1; unb=100"
+    );
+    // 校验已加密持久化到数据库
+    let db_cookie_enc: Vec<u8> =
+        sqlx::query_scalar("SELECT cookie_enc FROM accounts WHERE id = ?")
+            .bind(acc.0)
+            .fetch_one(h.pool.as_sqlite().unwrap())
+            .await
+            .unwrap();
+    let db_cookie = h.crypto.decrypt_string(&db_cookie_enc, aad::ACCOUNT_COOKIE).unwrap();
+    assert_eq!(db_cookie, "cookie2=refreshed-1; unb=100");
+    assert!(
+        h.alerts
+            .messages()
+            .iter()
+            .all(|a| a.category != AlertCategory::Risk),
+        "successful auto-recovery must not emit false-alarm Risk alert"
+    );
+
+    // 2. 冷却期内再次 Session过期 -> 立即熔断 RiskPaused，不重复调用 Sidecar
+    assert!(mock.inject_token_expired("login session expired: Session过期"));
+    h.wait_status(acc, AccountStatus::RiskPaused).await;
+    assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    assert!(h
+        .alerts
+        .messages()
+        .iter()
+        .any(|a| a.category == AlertCategory::Risk && a.level == AlertLevel::Critical));
+
+    // 3. 人工点击「解除并启动」后清除冷却，若 Sidecar 续期返回 401 -> 立即升级 RiskPaused
+    refresher.succeed.store(false, Ordering::SeqCst);
+    h.supervisor.start_account(acc).await.unwrap();
+    h.wait_status(acc, AccountStatus::Online).await;
+
+    assert!(mock.inject_token_expired("login session expired: Session过期"));
+    h.wait_status(acc, AccountStatus::RiskPaused).await;
+    assert_eq!(refresher.calls.load(Ordering::SeqCst), 2);
 
     h.supervisor.shutdown_all().await;
 }

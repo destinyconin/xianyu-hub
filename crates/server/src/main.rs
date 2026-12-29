@@ -266,15 +266,7 @@ async fn serve(cfg: AppConfig) -> Result<()> {
         );
     }
 
-    // 1. 多渠道告警中枢
-    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
-        build_core_services(&cfg, &pool, &crypto).await?;
-
-    let reconciler_cancel = CancellationToken::new();
-    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
-    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
-
-    // 7. 会话保活 / 真实闲鱼扫码登录适配器
+    // 1. 会话保活 / 真实闲鱼扫码登录适配器（注入监管中心，支持 Session 过期时自动无感续期）
     let session_refresher: Arc<dyn SessionRefresher> = if cfg.sidecar.enabled {
         let token = env_opt(&cfg.sidecar.auth_token_env).map(SecretString::new);
         let sidecar = HttpSidecarRefresher::new(SidecarClientConfig {
@@ -288,6 +280,14 @@ async fn serve(cfg: AppConfig) -> Result<()> {
     } else {
         Arc::new(ManualCookieRefresher)
     };
+
+    // 2. 核心业务服务装配（含多渠道告警中枢与账号监管）
+    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
+        build_core_services(&cfg, &pool, &crypto, Some(session_refresher.clone())).await?;
+
+    let reconciler_cancel = CancellationToken::new();
+    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
+    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
 
     let admin_token = cfg.load_admin_token();
 
@@ -385,13 +385,6 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
     cfg.server.cookie_secure = false;
     cfg.server.cors_origins.clear();
 
-    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
-        build_core_services(&cfg, &pool, &crypto).await?;
-
-    let reconciler_cancel = CancellationToken::new();
-    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
-    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
-
     let auth_client = Arc::new(RemoteAuthClient::new(&cfg.desktop.auth_server_url)?);
     let dynamic_refresher = Arc::new(DynamicSessionRefresher::new(
         Arc::new(ManualCookieRefresher),
@@ -405,6 +398,13 @@ async fn serve_desktop(mut cfg: AppConfig) -> Result<()> {
         dynamic_refresher.clone(),
         desktop_shutdown.clone(),
     )?);
+
+    let (delivery, responder, notifier, supervisor, reconciler, started_accounts) =
+        build_core_services(&cfg, &pool, &crypto, Some(dynamic_refresher.clone())).await?;
+
+    let reconciler_cancel = CancellationToken::new();
+    let reconciler_handle = reconciler.clone().spawn(reconciler_cancel.clone());
+    let housekeeping_handle = spawn_db_housekeeping(pool.clone(), reconciler_cancel.clone());
 
     // 后台尝试自动拉起已安装的本地扫码 Sidecar（未安装时不阻断主界面启动）
     let sidecar_boot_mgr = desktop_env.clone();
@@ -508,6 +508,7 @@ async fn build_core_services(
     cfg: &AppConfig,
     pool: &DbPool,
     crypto: &Crypto,
+    session_refresher: Option<Arc<dyn SessionRefresher>>,
 ) -> Result<(
     DeliveryEngine,
     ResponderEngine,
@@ -575,7 +576,7 @@ async fn build_core_services(
         command_channel_size: cfg.supervisor.command_channel_size,
         shutdown_grace_ms: cfg.server.shutdown_grace_secs * 1_000,
     };
-    let supervisor = AccountSupervisor::new(
+    let mut supervisor = AccountSupervisor::new(
         sup_cfg,
         web_factory,
         AccountRepo::new(pool.clone(), crypto.clone()),
@@ -583,6 +584,9 @@ async fn build_core_services(
         responder.clone(),
         notifier.clone(),
     );
+    if let Some(refresher) = session_refresher {
+        supervisor = supervisor.with_session_refresher(refresher);
+    }
     let started_accounts = supervisor.load_and_start_all().await?;
 
     let reconciler = DeliveryReconciler::new(

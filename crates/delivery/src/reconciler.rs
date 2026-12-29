@@ -49,6 +49,7 @@ impl DeliveryReconciler {
                 self.cfg.pending_poll_interval_ms.max(500),
             ));
             poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut poll_round: u64 = 0;
 
             info!(
                 reconcile_interval_ms = self.cfg.reconcile_interval_ms,
@@ -79,6 +80,15 @@ impl DeliveryReconciler {
                         }
                     }
                     _ = poll_tick.tick() => {
+                        poll_round = poll_round.wrapping_add(1);
+                        // 生产周期加入随机拟人化抖动（1.5s~9.5s），打破固定整点轮询指纹以降低平台风控概率
+                        if self.cfg.pending_poll_interval_ms >= 5_000 {
+                            let jitter_ms = rand::random::<u64>() % 8_000 + 1_500;
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+                            }
+                        }
                         match self.poll_pending_shipments().await {
                             Ok(rep) if rep.discovered_pending_orders > 0 => {
                                 info!(
@@ -91,8 +101,18 @@ impl DeliveryReconciler {
                             Ok(_) => {}
                             Err(e) => warn!(error = %e, "pending shipment poll error"),
                         }
-                        if let Err(e) = self.poll_pending_rates_with_cancel(cancel.clone()).await {
-                            warn!(error = %e, "pending rate poll error");
+                        // 待评价兜底改为每 3 轮执行一次并错峰间隔，避免两个 seller.goofish.com MTOP 接口同毫秒并发触发风控
+                        if poll_round == 1 || poll_round % 3 == 0 {
+                            if self.cfg.pending_poll_interval_ms >= 5_000 {
+                                let gap_ms = rand::random::<u64>() % 2_000 + 1_200;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(gap_ms)) => {}
+                                }
+                            }
+                            if let Err(e) = self.poll_pending_rates_with_cancel(cancel.clone()).await {
+                                warn!(error = %e, "pending rate poll error");
+                            }
                         }
                     }
                 }

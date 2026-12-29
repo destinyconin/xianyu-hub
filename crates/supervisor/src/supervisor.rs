@@ -17,6 +17,7 @@ use xh_protocol::{
     ChatTarget, ProtocolFactory, RemoteItemDetail, RemoteItemListPage, SendReceipt, XianyuProtocol,
 };
 use xh_responder::ResponderEngine;
+use xh_session_keeper::SessionRefresher;
 
 use crate::actor::{AccountActor, AccountCommand, ActorDeps, RateLimitedProtocol};
 use crate::error::SupervisorError;
@@ -64,12 +65,32 @@ impl AccountSupervisor {
             delivery,
             responder,
             notifier,
+            session_refresher: None,
             clock: Arc::new(SystemClock),
             events_tx,
         });
         Self {
             deps,
             accounts: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// 注入会话自动续期适配器（如 Sidecar Playwright 续期），登录态失效时优先自动无感续期而非立即熔断。
+    pub fn with_session_refresher(self, refresher: Arc<dyn SessionRefresher>) -> Self {
+        let deps = Arc::new(ActorDeps {
+            supervisor_cfg: self.deps.supervisor_cfg.clone(),
+            factory: self.deps.factory.clone(),
+            repo: self.deps.repo.clone(),
+            delivery: self.deps.delivery.clone(),
+            responder: self.deps.responder.clone(),
+            notifier: self.deps.notifier.clone(),
+            session_refresher: Some(refresher),
+            clock: self.deps.clock.clone(),
+            events_tx: self.deps.events_tx.clone(),
+        });
+        Self {
+            deps,
+            accounts: self.accounts,
         }
     }
 
@@ -81,6 +102,7 @@ impl AccountSupervisor {
             delivery: self.deps.delivery.clone(),
             responder: self.deps.responder.clone(),
             notifier: self.deps.notifier.clone(),
+            session_refresher: self.deps.session_refresher.clone(),
             clock,
             events_tx: self.deps.events_tx.clone(),
         });

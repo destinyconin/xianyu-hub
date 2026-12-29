@@ -35,6 +35,7 @@ use xh_protocol::{
     SendReceipt, XianyuProtocol,
 };
 use xh_responder::{IncomingChatContext, ReplyDecision, ResponderEngine};
+use xh_session_keeper::SessionRefresher;
 
 use crate::error::SupervisorError;
 use crate::repo::AccountRepo;
@@ -275,6 +276,7 @@ pub(crate) struct ActorDeps {
     pub delivery: DeliveryEngine,
     pub responder: ResponderEngine,
     pub notifier: NotifierHub,
+    pub session_refresher: Option<Arc<dyn SessionRefresher>>,
     pub clock: Arc<dyn Clock>,
     pub events_tx: broadcast::Sender<SupervisorEvent>,
 }
@@ -297,6 +299,8 @@ pub(crate) struct AccountActor {
     reconnect_attempts: u32,
     last_online_at: Option<i64>,
     last_error_at: Option<i64>,
+    /// 上次尝试自动续期 Cookie 的时间戳（10 分钟冷却，避免死循环重试）。
+    last_auto_refresh_at: Option<i64>,
 }
 
 impl AccountActor {
@@ -326,6 +330,7 @@ impl AccountActor {
             reconnect_attempts: 0,
             last_online_at: None,
             last_error_at: None,
+            last_auto_refresh_at: None,
         }
     }
 
@@ -346,7 +351,9 @@ impl AccountActor {
             tokio::time::interval_at(tokio::time::Instant::now() + sync_period, sync_period);
         cookie_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let keepalive_period = Duration::from_secs(3 * 60 * 60);
+        // 闲鱼 MTOP 短期会话约 60 分钟轮换，每 35 分钟主动执行一次静默保活并持久化新 Cookie，
+        // 避免闲置 1 小时后触发 Session过期 导致风控熔断。
+        let keepalive_period = Duration::from_secs(35 * 60);
         let mut keepalive_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + keepalive_period,
             keepalive_period,
@@ -448,6 +455,7 @@ impl AccountActor {
                 self.consecutive_errors = 0;
                 self.reconnect_attempts = 0;
                 self.reconnect_sleep = None;
+                self.last_auto_refresh_at = None;
                 self.connect_now().await;
             }
             AccountCommand::Pause { reason } => {
@@ -507,6 +515,7 @@ impl AccountActor {
                         }
                     }
                 } else if cookie_changed {
+                    self.last_auto_refresh_at = None;
                     if let Err(e) = self.protocol.update_cookie(self.config.cookie.clone()).await {
                         warn!(
                             account_id = %self.config.account_id,
@@ -1449,11 +1458,119 @@ impl AccountActor {
         self.reconnect_sleep = Some(Box::pin(tokio::time::sleep(delay)));
     }
 
-    /// 风控熔断：立即断开 WS、状态置为 `RiskPaused`、停止重连、通过 `notifier` 发送含建议动作的告警。
+    /// 当遇到 `CookieExpired`（Session过期）时，在触发风控熔断前优先执行两级无感自动续期：
+    /// 1. 协议层 `silentHasLogin.do` + `_m_h5_tk` 轻量静默续期；
+    /// 2. 注入的 Sidecar（Playwright 浏览器兜底）`refresh_cookie` 深度续期。
+    /// 10 分钟内最多自动尝试一次，防止真正失效的 Cookie 无限循环。
+    async fn try_auto_recover_expired_session(&mut self) -> Option<String> {
+        let now = self.deps.clock.now_ms();
+        if self
+            .last_auto_refresh_at
+            .is_some_and(|ts| now.saturating_sub(ts) < 10 * 60_000)
+        {
+            return None;
+        }
+        self.last_auto_refresh_at = Some(now);
+
+        // 1. 先尝试协议层轻量续期，检查 Cookie 是否更新
+        let prev_cookie = self.config.cookie.expose().to_owned();
+        if let Ok(Some(updated)) = self.protocol.keepalive_cookie().await {
+            if !updated.is_empty() && updated.expose() != prev_cookie {
+                let _ = self
+                    .deps
+                    .repo
+                    .persist_refreshed_cookie(self.config.account_id, updated.expose(), now)
+                    .await;
+                self.config.cookie = updated;
+                info!(
+                    account_id = %self.config.account_id,
+                    name = %self.config.name,
+                    "auto-recovered expired session via silentHasLogin keepalive"
+                );
+                return Some("已通过 silentHasLogin 自动续期 Cookie，正在重新连接".into());
+            }
+        }
+
+        // 2. 若已配置外部 Sidecar 续期器（支持 Playwright 浏览器兜底刷新），尝试深度无感续期
+        let Some(refresher) = self.deps.session_refresher.clone() else {
+            return None;
+        };
+        if refresher.kind() == "manual" {
+            return None;
+        }
+
+        info!(
+            account_id = %self.config.account_id,
+            name = %self.config.name,
+            refresher_kind = refresher.kind(),
+            "session expired; attempting automatic cookie refresh via sidecar before RiskPaused"
+        );
+        let ctx = self.config.to_protocol_context();
+        match refresher.refresh_cookie(&ctx).await {
+            Ok(outcome) if !outcome.cookie.is_empty() => {
+                if let Err(e) = self
+                    .deps
+                    .repo
+                    .persist_refreshed_cookie(
+                        self.config.account_id,
+                        outcome.cookie.expose(),
+                        now,
+                    )
+                    .await
+                {
+                    warn!(
+                        account_id = %self.config.account_id,
+                        error = %e,
+                        "sidecar refresh succeeded but failed persisting cookie"
+                    );
+                }
+                self.config.cookie = outcome.cookie.clone();
+                let _ = self.protocol.update_cookie(outcome.cookie).await;
+                info!(
+                    account_id = %self.config.account_id,
+                    name = %self.config.name,
+                    "auto-recovered expired session via sidecar refresher"
+                );
+                Some("已通过 Sidecar 自动无感续期 Cookie，正在重新连接".into())
+            }
+            Ok(_) => {
+                warn!(
+                    account_id = %self.config.account_id,
+                    "sidecar refresher returned empty cookie"
+                );
+                None
+            }
+            Err(e) => {
+                warn!(
+                    account_id = %self.config.account_id,
+                    name = %self.config.name,
+                    error = %e,
+                    "automatic sidecar session refresh failed; escalating to RiskPaused"
+                );
+                None
+            }
+        }
+    }
+
+    /// 风控熔断：登录态过期时先尝试两级无感自动续期；真正不可恢复时立即断开 WS、状态置为 `RiskPaused` 并告警。
     async fn trip_circuit_breaker(&mut self, kind: RiskKind, detail: &str) {
         if self.status == AccountStatus::RiskPaused {
             return;
         }
+
+        if kind == RiskKind::CookieExpired {
+            if let Some(note) = self.try_auto_recover_expired_session().await {
+                self.consecutive_errors = 0;
+                self.reconnect_attempts = 0;
+                self.event_stream = None;
+                self.protocol.disconnect().await;
+                self.set_status(AccountStatus::Reconnecting, Some(note), false, true)
+                    .await;
+                self.reconnect_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(400))));
+                return;
+            }
+        }
+
         warn!(
             account_id = %self.config.account_id,
             name = %self.config.name,

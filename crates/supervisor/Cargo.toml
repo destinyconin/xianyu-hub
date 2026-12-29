@@ -14,6 +14,7 @@ xh-storage.workspace = true
 xh-delivery.workspace = true
 xh-responder.workspace = true
 xh-notifier.workspace = true
+xh-session-keeper.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
 futures.workspace = true
