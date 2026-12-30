@@ -12,8 +12,10 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use xh_domain::account::ProxyConfig;
+use xh_domain::crypto::aad;
 use xh_domain::ids::AccountId;
 use xh_session_keeper::{QrPollStatus, RefreshOutcome, SessionRefresher};
+use xh_storage::DbPool;
 
 use crate::api::auth::{
     check_qr_rate_limit, ensure_account_access, validate_proxy_ssrf, AuthUser,
@@ -59,9 +61,43 @@ pub async fn start_qr(
 
     check_qr_rate_limit(&state, user.id).await?;
 
-    let proxy = match req.proxy_url.as_deref() {
+    let proxy = match req
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => ProxyConfig::parse(raw)?,
-        None => ProxyConfig::direct(),
+        None => {
+            // 原账号重新扫码且未手填新代理时，自动复用数据库内该账号已保存的加密代理，保持登录出口 IP 一致
+            if let Some(aid) = req.account_id {
+                let stored_enc: Option<Vec<u8>> = match &state.pool {
+                    DbPool::Sqlite(p) => {
+                        sqlx::query_scalar("SELECT proxy_url_enc FROM accounts WHERE id = ?")
+                            .bind(aid)
+                            .fetch_optional(p)
+                            .await?
+                            .flatten()
+                    }
+                    DbPool::Postgres(p) => {
+                        sqlx::query_scalar("SELECT proxy_url_enc FROM accounts WHERE id = $1")
+                            .bind(aid)
+                            .fetch_optional(p)
+                            .await?
+                            .flatten()
+                    }
+                };
+                match stored_enc {
+                    Some(enc) => {
+                        let url = state.crypto.decrypt_string(&enc, aad::ACCOUNT_PROXY_URL)?;
+                        ProxyConfig::parse(&url)?
+                    }
+                    None => ProxyConfig::direct(),
+                }
+            } else {
+                ProxyConfig::direct()
+            }
+        }
     };
     validate_proxy_ssrf(&proxy).await?;
     let challenge = state

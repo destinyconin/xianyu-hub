@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
-# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.2.exe）
-# 注意：v0.1.2 原生 WebView2 桌面壳官方发行包由 .github/workflows/release-windows.yml
+# 交叉编译 Windows x86_64 EXE 与 NSIS 安装包（XianyuHub-Setup-v0.1.3.exe）
+# 注意：v0.1.3 原生 WebView2 桌面壳官方发行包由 .github/workflows/release-windows.yml
 #       在原生 Windows MSVC 环境静态链接 WebView2LoaderStatic.lib 构建。
 # ==============================================================================
 FROM rust:1-bookworm AS win-builder
 
-ARG APP_VERSION=0.1.2
+ARG APP_VERSION=0.1.3
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-mingw-w64-x86-64 \

@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.2"
+  !define APP_VERSION "0.1.3"
 !endif
 
 !ifndef DIST_BIN_DIR

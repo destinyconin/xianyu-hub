@@ -820,10 +820,13 @@
                 </div>
               </div>
               <div class="actions-cell">
+                ${(a.status === 'risk_paused' || !a.has_cookie)
+                  ? `<button class="btn btn-primary btn-sm" data-acc-relogin="${a.id}">重新扫码登录</button>`
+                  : `<button class="btn btn-soft-primary btn-sm" data-acc-relogin="${a.id}">重新扫码</button>`}
                 <button class="btn btn-soft-primary btn-sm" data-dash-aftersales="${a.id}">售后设置</button>
                 ${a.status === 'online'
                   ? `<button class="btn btn-secondary btn-sm" data-acc-pause="${a.id}">暂停</button>`
-                  : `<button class="btn btn-primary btn-sm" data-acc-start="${a.id}">${a.status === 'risk_paused' ? '解除并启动' : '启动'}</button>`}
+                  : `<button class="btn ${(a.status === 'risk_paused' || !a.has_cookie) ? 'btn-secondary' : 'btn-primary'} btn-sm" data-acc-start="${a.id}">${a.status === 'risk_paused' ? '解除并启动' : '启动'}</button>`}
               </div>
             </div>
             ${a.status_reason ? `<div class="text-warn" style="font-size:12px">${esc(a.status_reason)}</div>` : ''}
@@ -1108,9 +1111,12 @@
                   </div>
                 </div>
                 <div class="entity-controls">
+                  ${(a.status === 'risk_paused' || !a.has_cookie)
+                    ? `<button class="btn btn-primary btn-sm" data-acc-relogin="${a.id}">重新扫码登录</button>`
+                    : `<button class="btn btn-soft-primary btn-sm" data-acc-relogin="${a.id}">重新扫码</button>`}
                   ${a.status === 'online'
                     ? `<button class="btn btn-secondary btn-sm" data-acc-pause="${a.id}">暂停运行</button>`
-                    : `<button class="btn btn-primary btn-sm" data-acc-start="${a.id}">${a.status === 'risk_paused' ? '解除熔断并上线' : '立即上线'}</button>`}
+                    : `<button class="btn ${(a.status === 'risk_paused' || !a.has_cookie) ? 'btn-secondary' : 'btn-primary'} btn-sm" data-acc-start="${a.id}">${a.status === 'risk_paused' ? '解除熔断并上线' : '立即上线'}</button>`}
                   <button class="btn btn-soft-primary btn-sm" data-acc-aftersales="${a.id}">好评与小红花</button>
                 </div>
               </div>
@@ -1459,7 +1465,11 @@
             <label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="ai_enabled" ${acc && acc.ai_enabled ? 'checked' : ''} /> 开启 AI 客服</label>
             <label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="auto_rate_enabled" ${acc && acc.auto_rate_enabled ? 'checked' : ''} /> 开启自动好评</label>
             <label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="auto_red_flower_enabled" ${acc && acc.auto_red_flower_enabled ? 'checked' : ''} /> 开启自动求小红花</label>
-            ${!isEdit ? `<label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="auto_start" checked /> 创建后立即上线</label>` : ''}
+            ${!isEdit
+              ? `<label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="auto_start" checked /> 创建后立即上线</label>`
+              : (acc.status !== 'online'
+                ? `<label class="checkbox-label"><input class="ios-checkbox" type="checkbox" name="auto_start" checked /> 保存后自动解除熔断并上线</label>`
+                : '')}
           </div>
           <div class="settings-group" style="margin-bottom:0">
             <h4 class="settings-group-title">自动好评与求小红花参数</h4>
@@ -1670,12 +1680,12 @@
           }
           if (proxy) payload.proxy_url = proxy;
           if (isEdit && f.elements.enabled) payload.enabled = f.elements.enabled.checked;
-          if (!isEdit) payload.auto_start = f.elements.auto_start.checked;
+          if (f.elements.auto_start) payload.auto_start = f.elements.auto_start.checked;
 
           try {
             if (isEdit) {
               await api(`/api/v1/accounts/${acc.id}`, { method: 'PATCH', body: payload });
-              toast('账号配置已更新并热重载', 'success');
+              toast(payload.auto_start ? '账号凭据已更新并正在自动上线' : '账号配置已更新并热重载', 'success');
             } else {
               await api('/api/v1/accounts', { method: 'POST', body: payload });
               toast('账号创建成功', 'success');
@@ -1684,6 +1694,270 @@
             refreshCurrentView();
           } catch (e) { toast(`保存失败：${e.message}`, 'danger'); }
         });
+      },
+    });
+  }
+
+  /**
+   * 原账号一键「重新扫码登录 / 更新 Cookie」并自动恢复上线（完整保留 SKU 卡密绑定、回复规则与售后配置）。
+   */
+  async function openAccountReloginModal(acc) {
+    stopQrPolling();
+    const caps = await api('/api/v1/qr/capabilities').catch(() => ({
+      sidecar_enabled: state.sidecarEnabled,
+      refresher_kind: 'manual',
+    }));
+
+    let pendingTicket = null;
+    let pendingNick = null;
+    let pendingUid = null;
+    let activeSessionToken = null;
+    let activeExpiresAt = 0;
+
+    showModal({
+      title: `重新扫码登录 · ${acc.name} (#${acc.id})`,
+      size: 'modal-md',
+      bodyHtml: `
+        <div class="invite-notice" style="margin-bottom:14px">
+          <strong>原账号无损续登：</strong>重新登录后，已绑定的 <strong>商品与 SKU 卡密库、单品发货开关、自动回复、AI 客服、自动好评与求小红花</strong> 将 100% 完整保留并自动解除熔断恢复上线，无需删除账号。
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px;display:flex;gap:12px;flex-wrap:wrap">
+          <span>原账号：<strong style="color:var(--text)">${esc(acc.name)}</strong></span>
+          <span class="mono">原 UID：${esc(acc.xianyu_user_id || '未识别')}</span>
+          <span class="mono">自动沿用出口：${esc(acc.proxy_safe)}</span>
+        </div>
+
+        <div class="qr-panel" style="margin-bottom:0">
+          <div class="toolbar" style="margin-bottom:10px">
+            <div class="tabs">
+              <button type="button" class="tab-btn ${caps.sidecar_enabled ? 'active' : ''}" id="relogin-tab-qr">闲鱼扫码登录</button>
+              <button type="button" class="tab-btn ${caps.sidecar_enabled ? '' : 'active'}" id="relogin-tab-cookie">手动粘贴 Cookie</button>
+            </div>
+            <span class="pill ${caps.sidecar_enabled ? 'pill-success' : 'pill-warn'}">
+              ${caps.sidecar_enabled ? '扫码服务已就绪' : '扫码服务未启用'}
+            </span>
+          </div>
+
+          <div id="relogin-pane-qr" class="${caps.sidecar_enabled ? '' : 'hidden'}">
+            ${!caps.sidecar_enabled && (caps.desktop_mode || state.desktopMode) ? `
+              <div class="qr-desktop-callout" style="margin-bottom:10px">
+                <div>
+                  <strong>尚未安装本地闲鱼扫码运行组件</strong>
+                  <div class="muted" style="font-size:12px">点击右侧按钮一键下载安装便携版 Python 与扫码依赖后立即启用。</div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-relogin-open-env">${svgIcon('download', 13)} 一键安装</button>
+              </div>
+            ` : ''}
+
+            <div class="qr-stage" id="relogin-qr-stage">
+              <div class="pill pill-warn hidden" id="relogin-verify-badge" style="margin-bottom:8px">安全人脸核验二维码（请再次用手机闲鱼扫码）</div>
+              <img class="qr-img hidden" id="relogin-qr-img" alt="闲鱼重新登录二维码" />
+              <div id="relogin-qr-status" style="font-weight:600;font-size:13px">${caps.sidecar_enabled ? '正在获取闲鱼官方登录二维码...' : '当前未启用扫码服务，请切换至「手动粘贴 Cookie」'}</div>
+              <div class="muted" id="relogin-qr-countdown" style="font-size:12px"></div>
+              <div class="toolbar-group" style="margin-top:10px;justify-content:center">
+                <button type="button" class="btn btn-secondary btn-sm ${caps.sidecar_enabled ? '' : 'hidden'}" id="btn-relogin-refresh-qr">${svgIcon('refresh', 13)} 重新获取二维码</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-relogin-to-cookie">改用手动粘贴 Cookie</button>
+              </div>
+            </div>
+
+            <div class="qr-result-card hidden" id="relogin-mismatch-card" style="border-color:var(--warn)">
+              <div style="font-weight:650;margin-bottom:6px" class="text-warn">检测到扫码账号与原账号 UID 不一致</div>
+              <div class="muted" style="font-size:12.5px;line-height:1.6" id="relogin-mismatch-desc"></div>
+              <div class="toolbar-group" style="margin-top:12px">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-relogin-rescan">换号重新扫码</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-relogin-force-apply">确认覆盖原账号并上线</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="relogin-pane-cookie" class="${caps.sidecar_enabled ? 'hidden' : ''}">
+            <div class="field" style="margin-bottom:10px">
+              <label>粘贴最新闲鱼 Web Cookie</label>
+              <textarea id="relogin-cookie-input" rows="4" placeholder="从浏览器 goofish.com 复制完整 Cookie，需包含 unb、cookie2、_m_h5_tk 等字段"></textarea>
+            </div>
+            <button type="button" class="btn btn-primary btn-block" id="btn-relogin-save-cookie">保存新 Cookie 并立即恢复上线</button>
+          </div>
+        </div>
+      `,
+      footerHtml: `<button type="button" class="btn btn-ghost" data-modal-close>关闭</button>`,
+      onMount: () => {
+        const switchTab = (tab) => {
+          $('#relogin-tab-qr').classList.toggle('active', tab === 'qr');
+          $('#relogin-tab-cookie').classList.toggle('active', tab === 'cookie');
+          $('#relogin-pane-qr').classList.toggle('hidden', tab !== 'qr');
+          $('#relogin-pane-cookie').classList.toggle('hidden', tab !== 'cookie');
+          if (tab !== 'qr') stopQrPolling();
+        };
+        $('#relogin-tab-qr').addEventListener('click', () => {
+          switchTab('qr');
+          if (caps.sidecar_enabled && !activeSessionToken) startReloginQr();
+        });
+        $('#relogin-tab-cookie').addEventListener('click', () => switchTab('cookie'));
+        $('#btn-relogin-to-cookie').addEventListener('click', () => switchTab('cookie'));
+        const envBtn = $('#btn-relogin-open-env');
+        if (envBtn) envBtn.addEventListener('click', () => openDesktopEnvModal('sidecar_deps'));
+
+        const applyTicketAndResume = async (ticket, nick) => {
+          $('#relogin-qr-status').className = 'text-info';
+          $('#relogin-qr-status').textContent = '扫码成功！正在加密保存新凭据并自动恢复上线...';
+          $('#relogin-qr-stage').classList.remove('hidden');
+          $('#relogin-mismatch-card').classList.add('hidden');
+          try {
+            const payload = {
+              qr_login_ticket: ticket,
+              enabled: true,
+              auto_start: true,
+            };
+            if (nick) payload.nick = nick;
+            await api(`/api/v1/accounts/${acc.id}`, { method: 'PATCH', body: payload });
+            toast(`账号 [${acc.name}] 已重新扫码并自动恢复上线，原有 SKU 卡密绑定与全部功能继续生效`, 'success');
+            closeModal();
+            setTimeout(() => refreshCurrentView(true), 250);
+          } catch (e) {
+            $('#relogin-qr-status').className = 'text-danger';
+            $('#relogin-qr-status').textContent = `保存凭据失败：${e.message}`;
+            toast(`续登失败：${e.message}`, 'danger');
+          }
+        };
+
+        const startReloginQr = async () => {
+          stopQrPolling();
+          pendingTicket = null;
+          pendingNick = null;
+          pendingUid = null;
+          activeSessionToken = null;
+          let lastVerifyQrUri = null;
+          $('#relogin-mismatch-card').classList.add('hidden');
+          $('#relogin-qr-stage').classList.remove('hidden');
+          $('#relogin-qr-img').classList.add('hidden');
+          $('#relogin-verify-badge').classList.add('hidden');
+          $('#relogin-qr-status').className = '';
+          $('#relogin-qr-status').textContent = '正在获取闲鱼官方登录二维码...';
+          $('#relogin-qr-countdown').textContent = '';
+
+          try {
+            const res = await api('/api/v1/qr/start', {
+              method: 'POST',
+              body: { account_id: acc.id },
+            });
+            activeSessionToken = res.session_token;
+            activeExpiresAt = res.expires_at_ms || (Date.now() + 240_000);
+            if (res.qr_image_data_uri) {
+              $('#relogin-qr-img').src = res.qr_image_data_uri;
+              $('#relogin-qr-img').classList.remove('hidden');
+            }
+            $('#relogin-qr-status').textContent = '请打开手机「闲鱼 App」扫描上方二维码并确认登录';
+
+            const pollSeq = state.qrPollSeq;
+            const tickPoll = async () => {
+              if (pollSeq !== state.qrPollSeq) return;
+              const remainSec = Math.max(0, Math.ceil((activeExpiresAt - Date.now()) / 1000));
+              const cdEl = $('#relogin-qr-countdown');
+              if (cdEl) cdEl.textContent = remainSec > 0 ? `二维码有效期剩余 ${remainSec} 秒` : '二维码已过期';
+
+              try {
+                const st = await api(`/api/v1/qr/${encodeURIComponent(activeSessionToken)}`);
+                if (pollSeq !== state.qrPollSeq) return;
+                if (st.status === 'scanned') {
+                  $('#relogin-qr-status').className = 'text-info';
+                  $('#relogin-qr-status').textContent = '已扫码，请在手机闲鱼 App 中点击「确认登录」';
+                } else if (st.status === 'verification_required') {
+                  $('#relogin-qr-status').className = 'text-warn';
+                  $('#relogin-qr-status').textContent = st.message || '检测到异地安全核验，请用手机闲鱼扫描上方人脸核验二维码';
+                  if (st.expires_at_ms) activeExpiresAt = st.expires_at_ms;
+                  if (st.qr_image_data_uri) {
+                    $('#relogin-verify-badge').classList.remove('hidden');
+                    if (lastVerifyQrUri !== st.qr_image_data_uri) {
+                      lastVerifyQrUri = st.qr_image_data_uri;
+                      $('#relogin-qr-img').src = st.qr_image_data_uri;
+                      $('#relogin-qr-img').classList.remove('hidden');
+                      toast('请扫描上方安全人脸核验二维码完成验证', 'warn');
+                    }
+                  }
+                } else if (st.status === 'failed') {
+                  stopQrPolling();
+                  activeSessionToken = null;
+                  $('#relogin-verify-badge').classList.add('hidden');
+                  $('#relogin-qr-status').className = 'text-danger';
+                  $('#relogin-qr-status').textContent = st.message || '扫码登录已取消或失败，请点击重新获取二维码';
+                  return;
+                } else if (st.status === 'expired') {
+                  stopQrPolling();
+                  activeSessionToken = null;
+                  $('#relogin-verify-badge').classList.add('hidden');
+                  $('#relogin-qr-status').className = 'text-warn';
+                  $('#relogin-qr-status').textContent = '二维码已过期，请点击下方「重新获取二维码」';
+                  return;
+                } else if (st.status === 'confirmed') {
+                  stopQrPolling();
+                  activeSessionToken = null;
+                  pendingTicket = st.login_ticket;
+                  pendingNick = st.nick || null;
+                  pendingUid = st.xianyu_user_id || null;
+
+                  // 防误扫保护：若扫到了不同的闲鱼 UID，先弹确认提示避免误覆盖原店铺
+                  if (acc.xianyu_user_id && pendingUid && acc.xianyu_user_id !== pendingUid) {
+                    $('#relogin-qr-stage').classList.add('hidden');
+                    $('#relogin-mismatch-desc').innerHTML = `
+                      当前账号原 UID 为 <strong class="mono">${esc(acc.xianyu_user_id)}</strong>，
+                      刚才扫码登录的闲鱼号 UID 为 <strong class="mono">${esc(pendingUid)}</strong>${pendingNick ? `（${esc(pendingNick)}）` : ''}。<br/>
+                      如果误扫了其他闲鱼账号，请点击「换号重新扫码」；若确认覆盖原账号登录态，请点击「确认覆盖原账号并上线」。
+                    `;
+                    $('#relogin-mismatch-card').classList.remove('hidden');
+                    toast('检测到扫码账号 UID 与原账号不一致，请确认', 'warn');
+                    return;
+                  }
+                  await applyTicketAndResume(pendingTicket, pendingNick);
+                  return;
+                }
+                if (pollSeq === state.qrPollSeq) {
+                  state.qrPollTimer = setTimeout(tickPoll, 1500);
+                }
+              } catch (err) {
+                if (pollSeq !== state.qrPollSeq) return;
+                stopQrPolling();
+                activeSessionToken = null;
+                $('#relogin-qr-status').className = 'text-danger';
+                $('#relogin-qr-status').textContent = `轮询中断：${err.message}`;
+              }
+            };
+            tickPoll();
+          } catch (e) {
+            $('#relogin-qr-status').className = 'text-danger';
+            $('#relogin-qr-status').textContent = `获取二维码失败：${e.message}`;
+            toast(e.message, 'warn');
+          }
+        };
+
+        $('#btn-relogin-refresh-qr').addEventListener('click', startReloginQr);
+        $('#btn-relogin-rescan').addEventListener('click', startReloginQr);
+        $('#btn-relogin-force-apply').addEventListener('click', async () => {
+          if (!pendingTicket) return;
+          await applyTicketAndResume(pendingTicket, pendingNick);
+        });
+
+        $('#btn-relogin-save-cookie').addEventListener('click', async () => {
+          const raw = String($('#relogin-cookie-input').value || '').trim();
+          if (!raw) return toast('请先粘贴完整闲鱼 Cookie', 'warn');
+          const btn = $('#btn-relogin-save-cookie');
+          btn.disabled = true;
+          try {
+            await api(`/api/v1/accounts/${acc.id}`, {
+              method: 'PATCH',
+              body: { cookie: raw, enabled: true, auto_start: true },
+            });
+            toast(`账号 [${acc.name}] Cookie 已更新并自动恢复上线，原有 SKU 卡密绑定继续生效`, 'success');
+            closeModal();
+            setTimeout(() => refreshCurrentView(true), 250);
+          } catch (e) {
+            toast(`更新失败：${e.message}`, 'danger');
+            btn.disabled = false;
+          }
+        });
+
+        if (caps.sidecar_enabled) {
+          startReloginQr();
+        }
       },
     });
   }
@@ -4605,6 +4879,10 @@
   // Shared Action Bindings
   // --------------------------------------------------------------------------
   function bindAccountQuickActions() {
+    $$('[data-acc-relogin]').forEach((b) => b.addEventListener('click', () => {
+      const acc = state.accounts.find((x) => x.id === Number(b.dataset.accRelogin));
+      if (acc) openAccountReloginModal(acc);
+    }));
     $$('[data-acc-start]').forEach((b) => b.addEventListener('click', async () => {
       try {
         await api(`/api/v1/accounts/${b.dataset.accStart}/start`, { method: 'POST' });

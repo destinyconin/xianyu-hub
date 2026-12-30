@@ -485,6 +485,9 @@ pub struct UpdateAccountRequest {
     pub delivery_delay_max_ms: Option<i64>,
     pub rate_limit_per_min: Option<i64>,
     pub manual_takeover_minutes: Option<i64>,
+    /// 更新凭据/配置后是否立即解除熔断并启动上线（用于一键重新扫码续登）。
+    #[serde(default)]
+    pub auto_start: Option<bool>,
 }
 
 pub async fn update_account(
@@ -573,28 +576,29 @@ pub async fn update_account(
         }
     }
 
-    let cur_delays: (i64, i64, i64, i64) = match &state.pool {
-        DbPool::Sqlite(p) => sqlx::query_as(
-            "SELECT reply_delay_min_ms, reply_delay_max_ms, delivery_delay_min_ms, delivery_delay_max_ms \
-             FROM accounts WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(p)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("账号 {id} 不存在")))?,
-        DbPool::Postgres(p) => sqlx::query_as(
-            "SELECT reply_delay_min_ms, reply_delay_max_ms, delivery_delay_min_ms, delivery_delay_max_ms \
-             FROM accounts WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(p)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("账号 {id} 不存在")))?,
-    };
+    let (cur_enabled, cur_rmin, cur_rmax, cur_dmin, cur_dmax): (bool, i64, i64, i64, i64) =
+        match &state.pool {
+            DbPool::Sqlite(p) => sqlx::query_as(
+                "SELECT enabled, reply_delay_min_ms, reply_delay_max_ms, delivery_delay_min_ms, delivery_delay_max_ms \
+                 FROM accounts WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(p)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("账号 {id} 不存在")))?,
+            DbPool::Postgres(p) => sqlx::query_as(
+                "SELECT enabled, reply_delay_min_ms, reply_delay_max_ms, delivery_delay_min_ms, delivery_delay_max_ms \
+                 FROM accounts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(p)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("账号 {id} 不存在")))?,
+        };
 
     let (reply_min, reply_max) = if req.reply_delay_min_ms.is_some() || req.reply_delay_max_ms.is_some() {
-        let mut a = req.reply_delay_min_ms.unwrap_or(cur_delays.0).max(0);
-        let mut b = req.reply_delay_max_ms.unwrap_or(cur_delays.1).max(0);
+        let mut a = req.reply_delay_min_ms.unwrap_or(cur_rmin).max(0);
+        let mut b = req.reply_delay_max_ms.unwrap_or(cur_rmax).max(0);
         if a > b {
             std::mem::swap(&mut a, &mut b);
         }
@@ -604,8 +608,8 @@ pub async fn update_account(
     };
     let (delivery_min, delivery_max) =
         if req.delivery_delay_min_ms.is_some() || req.delivery_delay_max_ms.is_some() {
-            let mut a = req.delivery_delay_min_ms.unwrap_or(cur_delays.2).max(0);
-            let mut b = req.delivery_delay_max_ms.unwrap_or(cur_delays.3).max(0);
+            let mut a = req.delivery_delay_min_ms.unwrap_or(cur_dmin).max(0);
+            let mut b = req.delivery_delay_max_ms.unwrap_or(cur_dmax).max(0);
             if a > b {
                 std::mem::swap(&mut a, &mut b);
             }
@@ -758,6 +762,15 @@ pub async fn update_account(
     }
 
     let _ = state.supervisor.reload_account(AccountId(id)).await;
+    if req.auto_start == Some(true) && req.enabled.unwrap_or(cur_enabled) {
+        let already_online = state
+            .supervisor
+            .snapshot(AccountId(id))
+            .is_some_and(|s| s.status == xh_domain::account::AccountStatus::Online);
+        if !already_online {
+            state.supervisor.start_account(AccountId(id)).await?;
+        }
+    }
     fetch_account_view(&state, id).await.map(Json)
 }
 

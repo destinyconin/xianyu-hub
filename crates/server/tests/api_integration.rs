@@ -948,3 +948,101 @@ async fn desktop_local_mode_remote_invite_register_login_and_local_data_isolatio
 
     server_task.abort();
 }
+
+/// 验证原账号重新扫码/更新 Cookie（`PATCH /api/v1/accounts/{id}` + `auto_start: true`）：
+/// 1. `account_id` 保持不变，Cookie 加密更新成功；
+/// 2. 原先配置好的商品与 SKU 卡密绑定关系、卡密分组库存全部完整保留并继续生效。
+#[tokio::test]
+async fn account_relogin_updates_cookie_and_preserves_sku_bindings() {
+    let h = ApiHarness::new().await;
+    let (_, _, admin_cookie) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "username": "admin", "password": "AdminPass#2026" })),
+        )
+        .await;
+    let cookie = admin_cookie.unwrap();
+
+    // 1. 创建账号、卡密分组并绑定 SKU
+    let (st, acc_json, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/accounts",
+            Some(&cookie),
+            Some(json!({
+                "name": "主店铺",
+                "cookie": "unb=2223544443489; cookie2=OLD_EXPIRED_COOKIE; _m_h5_tk=old_1",
+                "auto_start": false,
+                "auto_rate_enabled": true,
+                "auto_rate_delay_secs": 10,
+                "auto_red_flower_enabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_id = acc_json["id"].as_i64().unwrap();
+
+    let (st, grp_json, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/card-groups",
+            Some(&cookie),
+            Some(json!({ "name": "10美金卡池", "low_stock_threshold": 5 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_id = grp_json["id"].as_i64().unwrap();
+
+    let (st, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/bindings",
+            Some(&cookie),
+            Some(json!({
+                "account_id": acc_id,
+                "item_id": "1110082267102",
+                "sku_key": "面额:10美金",
+                "source_type": "card_pool",
+                "card_group_id": grp_id,
+                "keys_per_unit": 1,
+                "message_template": "卡密：{card_keys}",
+                "enabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. 通过 PATCH 原账号续登更新 Cookie 并传入 auto_start=true
+    let (st, updated_acc, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/accounts/{acc_id}"),
+            Some(&cookie),
+            Some(json!({
+                "cookie": "unb=2223544443489; cookie2=FRESH_RELOGGED_COOKIE; _m_h5_tk=new_2",
+                "enabled": true,
+                "auto_start": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_acc["id"], acc_id);
+    assert_eq!(updated_acc["has_cookie"], true);
+    assert_eq!(updated_acc["auto_rate_enabled"], true);
+    assert_eq!(updated_acc["auto_red_flower_enabled"], true);
+
+    // 3. 校验 SKU 卡密绑定关系完整保留、未被清空
+    let (st, bindings, _) = h
+        .call(Method::GET, "/api/v1/bindings", Some(&cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = bindings.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["account_id"], acc_id);
+    assert_eq!(arr[0]["item_id"], "1110082267102");
+    assert_eq!(arr[0]["sku_key"], "面额:10美金");
+    assert_eq!(arr[0]["card_group_id"], grp_id);
+    assert_eq!(arr[0]["enabled"], true);
+}
