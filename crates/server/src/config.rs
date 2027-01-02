@@ -240,7 +240,7 @@ impl Default for SidecarConfig {
             enabled: false,
             base_url: "http://127.0.0.1:9100".to_owned(),
             auth_token_env: "SIDECAR_TOKEN".to_owned(),
-            timeout_ms: 30_000,
+            timeout_ms: 45_000,
         }
     }
 }

@@ -436,11 +436,17 @@ impl AccountActor {
                 _ = keepalive_tick.tick() => {
                     if self.status == AccountStatus::Online {
                         match self.protocol.keepalive_cookie().await {
-                            Ok(_) => self.sync_cookie_to_db_if_changed().await,
-                            Err(e) => debug!(
+                            Ok(Some(_)) => self.sync_cookie_to_db_if_changed().await,
+                            Ok(None) => warn!(
                                 account_id = %self.config.account_id,
+                                name = %self.config.name,
+                                "periodic silentHasLogin keepalive returned unauthenticated; session may expire when cookie2 TTL ends"
+                            ),
+                            Err(e) => warn!(
+                                account_id = %self.config.account_id,
+                                name = %self.config.name,
                                 error = %e,
-                                "periodic cookie keepalive check skipped"
+                                "periodic cookie keepalive check failed"
                             ),
                         }
                     }
@@ -1472,10 +1478,13 @@ impl AccountActor {
         }
         self.last_auto_refresh_at = Some(now);
 
-        // 1. 先尝试协议层轻量续期，检查 Cookie 是否更新
-        let prev_cookie = self.config.cookie.expose().to_owned();
+        // 1. 先尝试协议层轻量续期（silentHasLogin.do 双模式 ltl/c2r + _m_h5_tk），确认 Cookie 确实刷新
+        let prev_cookie = self
+            .protocol
+            .current_cookie()
+            .unwrap_or_else(|| self.config.cookie.clone());
         if let Ok(Some(updated)) = self.protocol.keepalive_cookie().await {
-            if !updated.is_empty() && updated.expose() != prev_cookie {
+            if !updated.is_empty() && updated.expose() != prev_cookie.expose() {
                 let _ = self
                     .deps
                     .repo
@@ -1505,7 +1514,10 @@ impl AccountActor {
             refresher_kind = refresher.kind(),
             "session expired; attempting automatic cookie refresh via sidecar before RiskPaused"
         );
-        let ctx = self.config.to_protocol_context();
+        let mut ctx = self.config.to_protocol_context();
+        if !prev_cookie.is_empty() {
+            ctx.cookie = prev_cookie;
+        }
         match refresher.refresh_cookie(&ctx).await {
             Ok(outcome) if !outcome.cookie.is_empty() => {
                 if let Err(e) = self

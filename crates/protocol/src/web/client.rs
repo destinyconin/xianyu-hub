@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::debug;
+use tracing::{debug, info, warn};
 use xh_domain::account::{ProxyConfig, RiskKind};
 use xh_domain::ids::{AccountId, ItemId, MessageId, OrderId, XianyuUserId};
 use xh_domain::secret::SecretString;
@@ -178,11 +178,24 @@ impl WebXianyuClient {
 
         for val in headers.get_all(reqwest::header::SET_COOKIE) {
             let Ok(raw) = val.to_str() else { continue };
-            let Some(first) = raw.split(';').next() else { continue };
+            let mut segs = raw.split(';');
+            let Some(first) = segs.next() else { continue };
+            let is_deleting = segs.any(|attr| {
+                let a = attr.trim().to_ascii_lowercase();
+                a == "max-age=0" || a.starts_with("expires=thu, 01 jan 1970")
+            });
+            if is_deleting {
+                continue;
+            }
             let Some((k, v)) = first.split_once('=') else { continue };
             let k = k.trim();
             let v = v.trim();
-            if k.is_empty() || v.is_empty() || v == "\"\"" {
+            if k.is_empty()
+                || v.is_empty()
+                || v == "\"\""
+                || v.eq_ignore_ascii_case("deleted")
+                || k.eq_ignore_ascii_case("sdkSilent")
+            {
                 continue;
             }
             if !allow_session_cookies
@@ -199,6 +212,13 @@ impl WebXianyuClient {
                 pairs.push((k.to_owned(), v.to_owned()));
                 updated = true;
             }
+        }
+
+        // 移除历史残留的 sdkSilent 疲劳节流 Cookie，避免干扰后续续期或 Playwright 自动续登
+        let before_len = pairs.len();
+        pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("sdkSilent"));
+        if pairs.len() != before_len {
+            updated = true;
         }
 
         if updated {
@@ -251,74 +271,130 @@ impl WebXianyuClient {
     }
 
     /// 尝试调用闲鱼官方 `silentHasLogin.do` 静默续期短期会话 Cookie，并同步刷新 `_m_h5_tk`。
-    /// 必须先校验 `s_status` 与响应体 `content.data` 确认登录态真实有效，再合并 `Set-Cookie`，
-    /// 绝不将未登录响应下发的游客 `cookie2`（`resultCode=100` / `s_status=STATUS_NOT_EXISTED`）写入账号凭据。
+    ///
+    /// 对齐闲鱼官方 `goofish-auto-login/plugin.js` 双路径机制：
+    /// - `havana_lgc_exp` 未过期时优先走 `ltl=true`（长效登录续期），失败回退 `skipSessionFilter=true&c2r=true`；
+    /// - `cookie3_bak_exp` 未过期时优先走 `skipSessionFilter=true&c2r=true`（备份会话刷新 `cookie2`），失败回退 `ltl=true`；
+    /// - 发送前剥离 `sdkSilent` 疲劳节流 Cookie，且绝不将游客响应（`s_status=STATUS_NOT_EXISTED` 或无 `processFinished=true`）
+    ///   下发的 `cookie2` 写入账号凭据。
     async fn silent_has_login_refresh(&self) -> bool {
         let _guard = self.refresh_lock.lock().await;
         let cookie = self.current_cookie();
         if cookie.is_empty() {
             return false;
         }
-        let resp = self
-            .http
-            .post("https://passport.goofish.com/newlogin/silentHasLogin.do")
-            .query(&[
-                ("documentReferer", "https://www.goofish.com/"),
-                ("appName", "xianyu"),
-                ("appEntrance", "xianyu_sdkSilent"),
-                ("fromSite", "0"),
-                ("ltl", "true"),
-            ])
-            .header("Origin", &self.cfg.endpoints.origin)
-            .header(
-                "Referer",
-                format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/')),
-            )
-            .header("Accept", "*/*")
-            .header("Cache-Control", "no-cache")
-            .header("Pragma", "no-cache")
-            .header("Cookie", cookie.expose())
-            .send()
-            .await;
+        let now = now_ms();
+        let modes = choose_silent_refresh_modes(cookie.expose(), now);
+        let send_cookie = strip_sdk_silent_cookie(cookie.expose());
+        let referer = format!("{}/", self.cfg.endpoints.origin.trim_end_matches('/'));
+        let key_summary = summarize_renewal_cookie_keys(cookie.expose(), now);
+        let mut attempt_logs: Vec<String> = Vec::with_capacity(modes.len());
 
-        let ok = match resp {
-            Ok(r) => {
-                let status = r.status();
-                let resp_headers = r.headers().clone();
-                let body = r.json::<Value>().await.ok();
-                let authenticated =
-                    is_silent_has_login_authenticated(status, &resp_headers, body.as_ref());
-                if authenticated {
-                    let refreshed = self.merge_set_cookies_filtered(&resp_headers, true);
-                    debug!(
-                        account_id = %self.account_id,
-                        refreshed,
-                        status = %status,
-                        "silentHasLogin.do authenticated and cookies merged"
-                    );
-                    true
-                } else {
-                    debug!(
-                        account_id = %self.account_id,
-                        status = %status,
-                        s_status = resp_headers
-                            .get("s_status")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or(""),
-                        "silentHasLogin.do rejected (expired/guest session); discarded guest Set-Cookie"
-                    );
-                    false
+        for mode in modes {
+            let query = mode.query_params();
+            let resp = self
+                .http
+                .post("https://passport.goofish.com/newlogin/silentHasLogin.do")
+                .query(query)
+                .header("Origin", &self.cfg.endpoints.origin)
+                .header("Referer", &referer)
+                .header("Accept", "*/*")
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
+                .header("Cookie", &send_cookie)
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let resp_headers = r.headers().clone();
+                    let s_status = resp_headers
+                        .get("s_status")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let body = r.json::<Value>().await.ok();
+                    let authenticated =
+                        is_silent_has_login_authenticated(status, &resp_headers, body.as_ref());
+                    if authenticated {
+                        let mut refreshed = self.merge_set_cookies_filtered(&resp_headers, true);
+                        // 若服务端下发可信域 asyncUrls 同步 Cookie，补拉一次（最多 4 条）
+                        if let Some(urls) = body
+                            .as_ref()
+                            .and_then(|b| b.get("content"))
+                            .and_then(|c| c.get("data"))
+                            .and_then(|d| d.get("asyncUrls"))
+                            .and_then(Value::as_array)
+                        {
+                            for u in urls.iter().filter_map(Value::as_str).take(4) {
+                                if is_trusted_alibaba_https(u) {
+                                    let latest_cookie =
+                                        strip_sdk_silent_cookie(self.current_cookie().expose());
+                                    if let Ok(ar) = self
+                                        .http
+                                        .get(u)
+                                        .header("Origin", &self.cfg.endpoints.origin)
+                                        .header("Referer", &referer)
+                                        .header("Cookie", &latest_cookie)
+                                        .send()
+                                        .await
+                                    {
+                                        refreshed |= self.merge_set_cookies(ar.headers());
+                                    }
+                                }
+                            }
+                        }
+                        let _ = self.prime_h5_token().await;
+                        let post_summary =
+                            summarize_renewal_cookie_keys(self.current_cookie().expose(), now_ms());
+                        info!(
+                            account_id = %self.account_id,
+                            mode = mode.as_str(),
+                            status = %status,
+                            s_status = %s_status,
+                            refreshed,
+                            cookie_keys = %post_summary,
+                            "silentHasLogin.do authenticated and cookies merged"
+                        );
+                        return true;
+                    } else {
+                        let data = body
+                            .as_ref()
+                            .and_then(|b| b.get("content"))
+                            .and_then(|c| c.get("data"));
+                        let result_code = data.and_then(|d| d.get("resultCode")).and_then(Value::as_i64);
+                        let process_finished = data
+                            .and_then(|d| d.get("processFinished"))
+                            .and_then(Value::as_bool);
+                        let title_msg = data
+                            .and_then(|d| d.get("titleMsg"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        attempt_logs.push(format!(
+                            "{}(http={},s_status={},code={:?},finished={:?},msg={})",
+                            mode.as_str(),
+                            status.as_u16(),
+                            s_status,
+                            result_code,
+                            process_finished,
+                            title_msg.chars().take(40).collect::<String>()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    attempt_logs.push(format!("{}(err={})", mode.as_str(), e));
                 }
             }
-            Err(e) => {
-                debug!(account_id = %self.account_id, error = %e, "silentHasLogin.do failed");
-                false
-            }
-        };
-        if ok {
-            let _ = self.prime_h5_token().await;
         }
-        ok
+
+        warn!(
+            account_id = %self.account_id,
+            attempts = %attempt_logs.join("; "),
+            cookie_keys = %key_summary,
+            "silentHasLogin.do rejected across all renewal modes; discarded guest Set-Cookie"
+        );
+        false
     }
 
     /// 通用 mtop HTTP 调用管线：
@@ -1081,9 +1157,122 @@ fn is_already_red_flower_rejection(code: &str, message: &str) -> bool {
         || message.contains("不可重复")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilentRefreshMode {
+    Ltl,
+    C2r,
+}
+
+impl SilentRefreshMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ltl => "ltl",
+            Self::C2r => "c2r",
+        }
+    }
+
+    fn query_params(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Ltl => &[
+                ("documentReferer", "https://www.goofish.com/"),
+                ("appName", "xianyu"),
+                ("appEntrance", "xianyu_sdkSilent"),
+                ("fromSite", "0"),
+                ("ltl", "true"),
+            ],
+            Self::C2r => &[
+                ("documentReferer", "https://www.goofish.com/"),
+                ("appName", "xianyu"),
+                ("appEntrance", "xianyu_sdkSilent"),
+                ("fromSite", "0"),
+                ("skipSessionFilter", "true"),
+                ("c2r", "true"),
+            ],
+        }
+    }
+}
+
+fn parse_cookie_exp_ms(raw: &str, key: &str) -> Option<i64> {
+    extract_cookie_value(raw, key)?.parse::<i64>().ok()
+}
+
+fn choose_silent_refresh_modes(cookie_raw: &str, now: i64) -> [SilentRefreshMode; 2] {
+    let ltl_valid = parse_cookie_exp_ms(cookie_raw, "havana_lgc_exp").is_some_and(|exp| exp > now);
+    let c2r_valid =
+        parse_cookie_exp_ms(cookie_raw, "cookie3_bak_exp").is_some_and(|exp| exp > now);
+    if ltl_valid {
+        [SilentRefreshMode::Ltl, SilentRefreshMode::C2r]
+    } else if c2r_valid {
+        [SilentRefreshMode::C2r, SilentRefreshMode::Ltl]
+    } else {
+        [SilentRefreshMode::Ltl, SilentRefreshMode::C2r]
+    }
+}
+
+fn strip_sdk_silent_cookie(raw: &str) -> String {
+    raw.split(';')
+        .filter_map(|seg| {
+            let (k, v) = seg.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || k.eq_ignore_ascii_case("sdkSilent") {
+                None
+            } else {
+                Some(format!("{k}={v}"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn summarize_renewal_cookie_keys(raw: &str, now: i64) -> String {
+    let has_cookie2 = extract_cookie_value(raw, "cookie2").is_some();
+    let has_unb = extract_cookie_value(raw, "unb").is_some();
+    let has_lgc2 = extract_cookie_value(raw, "havana_lgc2_0").is_some()
+        || extract_cookie_value(raw, "havana_lgc2_77").is_some();
+    let lgc_exp = parse_cookie_exp_ms(raw, "havana_lgc_exp");
+    let has_c3 = extract_cookie_value(raw, "cookie3_bak").is_some();
+    let c3_exp = parse_cookie_exp_ms(raw, "cookie3_bak_exp");
+    let lgc_rem_h = lgc_exp.map(|e| (e - now) / 3_600_000);
+    let c3_rem_h = c3_exp.map(|e| (e - now) / 3_600_000);
+    format!(
+        "cookie2={has_cookie2},unb={has_unb},havana_lgc2={has_lgc2},havana_lgc_exp_h={lgc_rem_h:?},cookie3_bak={has_c3},cookie3_bak_exp_h={c3_rem_h:?}"
+    )
+}
+
+fn is_trusted_alibaba_https(raw_url: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    let h = h.trim_end_matches('.');
+    const TRUSTED: &[&str] = &[
+        "goofish.com",
+        "taobao.com",
+        "tmall.com",
+        "alibaba.com",
+        "alipay.com",
+        "alicdn.com",
+    ];
+    TRUSTED
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
 /// 严格判断 `passport.goofish.com/newlogin/silentHasLogin.do` 响应是否为真实有效登录态。
-/// 闲鱼未登录/会话失效时同样返回 HTTP 200 + `content.success=true`，但响应头 `s_status=STATUS_NOT_EXISTED`
-/// 且 `content.data.resultCode=100`（`您的登录态已失效，请重新登录`），同时下发游客 `cookie2`。
+///
+/// 根据闲鱼官方 `goofish-auto-login/plugin.js` 与 `havana-nlogin` 协议：
+/// - **续期成功**：HTTP 200，`content.success=true`，`content.data.resultCode=100` 且 **`processFinished=true`**
+///   （且无 `s_status=STATUS_NOT_EXISTED/EXPIRED/INVALID` 及失效提示 `titleMsg`）；
+/// - **未登录/失效游客响应**：同样返回 HTTP 200 + `content.success=true` + `resultCode=100`，
+///   但**不含 `processFinished=true`**，携带 `titleMsg="您的登录态已失效，请重新登录"`（且 `ltl=true` 下响应头含 `s_status=STATUS_NOT_EXISTED`），
+///   同时下发游客 `cookie2`。
 fn is_silent_has_login_authenticated(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -1117,10 +1306,6 @@ fn is_silent_has_login_authenticated(
     if data.get("hasLogin").and_then(Value::as_bool) == Some(false) {
         return false;
     }
-    let result_code = data.get("resultCode").and_then(Value::as_i64);
-    if result_code == Some(100) {
-        return false;
-    }
     if let Some(title_msg) = data.get("titleMsg").and_then(Value::as_str) {
         if title_msg.contains("失效")
             || title_msg.contains("重新登录")
@@ -1129,6 +1314,18 @@ fn is_silent_has_login_authenticated(
         {
             return false;
         }
+    }
+
+    let result_code = data.get("resultCode").and_then(Value::as_i64);
+    let process_finished = data.get("processFinished").and_then(Value::as_bool) == Some(true);
+
+    // 官方 plugin.js 判定：processFinished === true && resultCode === 100 即续期成功
+    if process_finished {
+        return true;
+    }
+    // 仅有 resultCode=100 但缺少 processFinished=true，按游客/未完成响应拒绝
+    if result_code == Some(100) {
+        return false;
     }
 
     data.get("hasLogin").and_then(Value::as_bool) == Some(true)
@@ -1201,6 +1398,53 @@ mod tests {
         assert!(!after.expose().contains("GUEST_COOKIE_POISON"));
         assert!(after.expose().contains("_m_h5_tk=fresh_12345"));
 
+        // 官方 plugin.js 真实成功响应：resultCode=100 且 processFinished=true（即使无 s_status 头也必须放行）
+        let empty_headers = reqwest::header::HeaderMap::new();
+        let plugin_ok_body = json!({
+            "content": {
+                "data": {
+                    "processFinished": true,
+                    "resultCode": 100,
+                    "sdkSilent": "1798986839340"
+                },
+                "status": 0,
+                "success": true
+            },
+            "hasError": false
+        });
+        assert!(is_silent_has_login_authenticated(
+            reqwest::StatusCode::OK,
+            &empty_headers,
+            Some(&plugin_ok_body)
+        ));
+
+        // 即使 processFinished=true，若 s_status=STATUS_NOT_EXISTED 或带失效 titleMsg 也必须拒绝
+        assert!(!is_silent_has_login_authenticated(
+            reqwest::StatusCode::OK,
+            &headers,
+            Some(&plugin_ok_body)
+        ));
+
+        // c2r=true 失效响应（无 s_status 头、resultCode=100、无 processFinished）必须拒绝
+        let c2r_expired_body = json!({
+            "content": {
+                "data": {
+                    "titleMsg": "您的登录态已失效，请重新登录",
+                    "sdkSilent": "1798986842158",
+                    "resultCode": 100,
+                    "changeView": "default"
+                },
+                "status": 0,
+                "success": true
+            },
+            "hasError": false
+        });
+        assert!(!is_silent_has_login_authenticated(
+            reqwest::StatusCode::OK,
+            &empty_headers,
+            Some(&c2r_expired_body)
+        ));
+
         // 有效登录态应通过校验
         let mut ok_headers = reqwest::header::HeaderMap::new();
         ok_headers.insert("s_status", "STATUS_OK".parse().unwrap());
@@ -1219,6 +1463,45 @@ mod tests {
             &ok_headers,
             Some(&ok_body)
         ));
+
+        // 验证 sdkSilent 绝不会混入合并结果，且 deleted / Max-Age=0 不会覆盖真实 Cookie
+        let mut renew_headers = reqwest::header::HeaderMap::new();
+        renew_headers.append(
+            reqwest::header::SET_COOKIE,
+            "cookie2=NEW_SESSION_COOKIE; Domain=.goofish.com; Path=/".parse().unwrap(),
+        );
+        renew_headers.append(
+            reqwest::header::SET_COOKIE,
+            "sdkSilent=1798986839340; Domain=.goofish.com; Path=/".parse().unwrap(),
+        );
+        renew_headers.append(
+            reqwest::header::SET_COOKIE,
+            "unb=deleted; Max-Age=0; Domain=.goofish.com; Path=/".parse().unwrap(),
+        );
+        assert!(client.merge_set_cookies_filtered(&renew_headers, true));
+        let renewed = client.current_cookie();
+        assert!(renewed.expose().contains("cookie2=NEW_SESSION_COOKIE"));
+        assert!(renewed.expose().contains("unb=12345"));
+        assert!(!renewed.expose().contains("sdkSilent"));
+
+        // 验证双模式优先级选择（与 goofish-auto-login/plugin.js 一致）
+        let now = 1_800_000_000_000i64;
+        assert_eq!(
+            choose_silent_refresh_modes("havana_lgc_exp=1800003600000; cookie3_bak_exp=1800007200000", now),
+            [SilentRefreshMode::Ltl, SilentRefreshMode::C2r]
+        );
+        assert_eq!(
+            choose_silent_refresh_modes("havana_lgc_exp=1799990000000; cookie3_bak_exp=1800007200000", now),
+            [SilentRefreshMode::C2r, SilentRefreshMode::Ltl]
+        );
+        assert_eq!(
+            choose_silent_refresh_modes("cookie3_bak_exp=1800007200000", now),
+            [SilentRefreshMode::C2r, SilentRefreshMode::Ltl]
+        );
+        assert_eq!(
+            strip_sdk_silent_cookie("unb=123; sdkSilent=9999999999999; cookie2=abc"),
+            "unb=123; cookie2=abc"
+        );
     }
 
     #[tokio::test]

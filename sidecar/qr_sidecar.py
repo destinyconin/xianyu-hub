@@ -64,6 +64,8 @@ API_GENERATE_QR = f"{PASSPORT_HOST}/newlogin/qrcode/generate.do"
 API_QUERY_QR = f"{PASSPORT_HOST}/newlogin/qrcode/query.do"
 API_FACE_CHECK = f"{PASSPORT_HOST}/iv/photoVerify/check.do"
 API_SILENT_HAS_LOGIN = f"{PASSPORT_HOST}/newlogin/silentHasLogin.do"
+API_QUERY_LOGIN_SETTINGS = f"{PASSPORT_HOST}/ac/account/queryLoginSettings.do"
+API_SET_LOGIN_SETTINGS = f"{PASSPORT_HOST}/ac/account/setLoginSettings.do"
 API_H5_TK = "https://h5api.m.goofish.com/h5/mtop.gaia.nodejs.gaia.idle.data.gw.v2.index.get/1.0/"
 API_LOGIN_USER = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.loginuser.get/1.0/"
 MTOP_APP_KEY = "34839810"
@@ -361,7 +363,130 @@ def _parse_cookie_str(raw: str) -> dict[str, str]:
 
 
 def _marshal_cookies(kv: dict[str, str]) -> str:
-    return "; ".join(f"{k}={v}" for k, v in kv.items() if k and v is not None)
+    return "; ".join(
+        f"{k}={v}"
+        for k, v in kv.items()
+        if k and v is not None and k.lower() != "sdksilent" and v.lower() != "deleted"
+    )
+
+
+def _strip_sdk_silent(kv: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in kv.items() if k.lower() != "sdksilent"}
+
+
+def _parse_exp_ms(kv: dict[str, str], key: str) -> int | None:
+    raw = (kv.get(key) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _summarize_renewal_cookies(kv: dict[str, str], now_ms: int | None = None) -> str:
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    lgc_exp = _parse_exp_ms(kv, "havana_lgc_exp")
+    c3_exp = _parse_exp_ms(kv, "cookie3_bak_exp")
+    lgc_h = (lgc_exp - now) // 3_600_000 if lgc_exp is not None else None
+    c3_h = (c3_exp - now) // 3_600_000 if c3_exp is not None else None
+    has_lgc2 = bool(kv.get("havana_lgc2_0") or kv.get("havana_lgc2_77"))
+    return (
+        f"cookie2={'cookie2' in kv},"
+        f"unb={'unb' in kv},"
+        f"havana_lgc2={has_lgc2},"
+        f"havana_lgc_exp_h={lgc_h},"
+        f"cookie3_bak={'cookie3_bak' in kv},"
+        f"cookie3_bak_exp_h={c3_h},"
+        f"had_sdkSilent={any(k.lower() == 'sdksilent' for k in kv)}"
+    )
+
+
+def _choose_silent_refresh_modes(
+    kv: dict[str, str], now_ms: int | None = None
+) -> list[tuple[str, dict[str, str]]]:
+    """对齐闲鱼官方 goofish-auto-login/plugin.js：按有效期优先选择 ltl=true 或 skipSessionFilter=true&c2r=true，并互为回退。"""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    ltl_params = {
+        "documentReferer": "https://www.goofish.com/",
+        "appName": "xianyu",
+        "appEntrance": "xianyu_sdkSilent",
+        "fromSite": "0",
+        "ltl": "true",
+    }
+    c2r_params = {
+        "documentReferer": "https://www.goofish.com/",
+        "appName": "xianyu",
+        "appEntrance": "xianyu_sdkSilent",
+        "fromSite": "0",
+        "skipSessionFilter": "true",
+        "c2r": "true",
+    }
+    lgc_exp = _parse_exp_ms(kv, "havana_lgc_exp")
+    c3_exp = _parse_exp_ms(kv, "cookie3_bak_exp")
+    if lgc_exp is not None and lgc_exp > now:
+        return [("ltl", ltl_params), ("c2r", c2r_params)]
+    if c3_exp is not None and c3_exp > now:
+        return [("c2r", c2r_params), ("ltl", ltl_params)]
+    return [("ltl", ltl_params), ("c2r", c2r_params)]
+
+
+def _is_silent_has_login_authenticated(status_code: int, s_status: str, body: Any) -> bool:
+    """
+    严格对齐闲鱼官方 goofish-auto-login/plugin.js 与 havana-nlogin：
+    - 官方续期成功判定：processFinished === true && resultCode === 100（且无 STATUS_NOT_EXISTED 及失效提示）；
+    - 游客/过期响应：同样返回 HTTP 200 + content.success=true + resultCode=100，但不含 processFinished=true，
+      且携带失效 titleMsg（ltl 模式下响应头含 s_status=STATUS_NOT_EXISTED）。
+    """
+    s_upper = (s_status or "").strip().upper()
+    if s_upper in ("STATUS_NOT_EXISTED", "STATUS_EXPIRED", "STATUS_INVALID"):
+        return False
+    if status_code not in (200, 302, 303):
+        return False
+    if not isinstance(body, dict):
+        return status_code in (302, 303) and s_upper == "STATUS_OK"
+    content = body.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(content, dict) or content.get("success") is not True or not isinstance(data, dict):
+        return False
+    if data.get("hasLogin") is False:
+        return False
+    title_msg = str(data.get("titleMsg") or "")
+    if any(k in title_msg for k in ("失效", "重新登录", "过期", "未登录")):
+        return False
+
+    result_code = data.get("resultCode")
+    process_finished = data.get("processFinished") is True
+    if process_finished:
+        return True
+    if result_code == 100:
+        return False
+
+    return (
+        data.get("hasLogin") is True
+        or bool(data.get("asyncUrls"))
+        or bool(data.get("redirectUrl"))
+        or bool(data.get("st"))
+        or result_code in (0, 200, 20000)
+        or s_upper == "STATUS_OK"
+    )
+
+
+def _merge_single_set_cookie(dst: dict[str, str], hdr: str) -> None:
+    parts = hdr.split(";")
+    first = parts[0]
+    for attr in parts[1:]:
+        a = attr.strip().lower()
+        if a == "max-age=0" or a.startswith("expires=thu, 01 jan 1970"):
+            return
+    if "=" not in first:
+        return
+    k, v = first.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if not k or not v or v == '""' or v.lower() == "deleted" or k.lower() == "sdksilent":
+        return
+    dst[k] = v
 
 
 def _merge_httpx_cookies(dst: dict[str, str], resp: httpx.Response, client: httpx.AsyncClient | None = None) -> None:
@@ -370,21 +495,19 @@ def _merge_httpx_cookies(dst: dict[str, str], resp: httpx.Response, client: http
         for c in client.cookies.jar:
             k = (c.name or "").strip()
             v = (c.value or "").strip()
-            if k and v and v != '""':
+            if k and v and v != '""' and v.lower() != "deleted" and k.lower() != "sdksilent":
                 dst[k] = v
-    for c in resp.cookies.jar:
-        k = (c.name or "").strip()
-        v = (c.value or "").strip()
-        if k and v and v != '""':
-            dst[k] = v
-    for hdr in resp.headers.get_list("set-cookie"):
-        first = hdr.split(";", 1)[0]
-        if "=" in first:
-            k, v = first.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            if k and v and v != '""':
+    for hist in list(resp.history) + [resp]:
+        for c in hist.cookies.jar:
+            k = (c.name or "").strip()
+            v = (c.value or "").strip()
+            if k and v and v != '""' and v.lower() != "deleted" and k.lower() != "sdksilent":
                 dst[k] = v
+        for hdr in hist.headers.get_list("set-cookie"):
+            _merge_single_set_cookie(dst, hdr)
+    # 清理历史残留的 sdkSilent，避免污染后续自动续登
+    for k in [key for key in dst if key.lower() == "sdksilent"]:
+        dst.pop(k, None)
 
 
 def _sanitize_form_params(raw: dict[str, Any]) -> dict[str, Any]:
@@ -429,7 +552,7 @@ def _extract_user_info_playwright(cookies: list[dict[str, Any]]) -> tuple[str, s
     for c in relevant:
         name = (c.get("name") or "").strip()
         val = (c.get("value") or "").strip()
-        if name:
+        if name and val and val != '""' and val.lower() != "deleted" and name.lower() != "sdksilent":
             kv[name] = val
     uid, nick = _extract_uid_and_nick(kv)
     return _marshal_cookies(kv), uid, nick
@@ -516,8 +639,62 @@ async def _fetch_login_nick(cookies: dict[str, str], proxy_url: str | None) -> s
     return None
 
 
+async def _ensure_long_login(cookies: dict[str, str], proxy_url: str | None, token: str) -> str:
+    """
+    登录确认后自动查询并开启闲鱼官方「保存登录信息」（LongLogin，对应 p_layout.js 的
+    queryLoginSettings.do / setLoginSettings.do status=0），争取签发长效 havana_lgc2 凭证。
+    """
+    params = {"fromSite": "77", "appName": "xianyu", "bizEntrance": "web"}
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Origin": "https://www.goofish.com",
+        "Referer": "https://www.goofish.com/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=_HTTP_TIMEOUT,
+            follow_redirects=False,
+            proxy=proxy_url,
+            cookies=_strip_sdk_silent(cookies),
+        ) as client:
+            q_resp = await client.post(API_QUERY_LOGIN_SETTINGS, params=params, data={}, headers=headers)
+            _merge_httpx_cookies(cookies, q_resp, client)
+            q_body = q_resp.json() if q_resp.text else {}
+            rv = q_body.get("returnValue") if isinstance(q_body, dict) else None
+            if not isinstance(rv, dict):
+                return f"query_http_{q_resp.status_code}"
+            can_open = bool(rv.get("canOpenLongLogin"))
+            has_long = bool(rv.get("hasLongTokenLogin"))
+            if has_long:
+                return "already_enabled"
+            if not can_open:
+                return "not_allowed"
+            # 官方 p_layout.js：status="0" 为开启「保存登录信息」，status="1" 为关闭
+            s_resp = await client.post(
+                API_SET_LOGIN_SETTINGS,
+                params=params,
+                data={"status": "0"},
+                headers=headers,
+            )
+            _merge_httpx_cookies(cookies, s_resp, client)
+            s_body = s_resp.json() if s_resp.text else {}
+            if isinstance(s_body, dict) and s_body.get("success") is True:
+                return "enabled_now"
+            return f"set_rejected({str(s_body.get('msgInfo') if isinstance(s_body, dict) else '')[:40]})"
+    except Exception as exc:
+        logger.debug("token=%s ensure long login skipped: %s", token, exc)
+        return "error"
+
+
 async def _finalize_confirmed_session(sess: QrSession) -> None:
-    """登录确认后补全 _m_h5_tk、提取 UID 与昵称并置为 confirmed。"""
+    """登录确认后尝试开启长效登录、补全 _m_h5_tk、提取 UID 与昵称并置为 confirmed。"""
+    long_login_state = await _ensure_long_login(sess.cookies, sess.proxy_url, sess.token)
     try:
         await _prime_mh5tk(sess.cookies, sess.proxy_url)
     except Exception as exc:
@@ -532,12 +709,14 @@ async def _finalize_confirmed_session(sess: QrSession) -> None:
     sess.nick = nick
     sess.status = "confirmed"
     logger.info(
-        "QR login CONFIRMED token=%s uid=%s has_cookie2=%s has_mh5tk=%s cookie_keys=%d",
+        "QR login CONFIRMED token=%s uid=%s has_cookie2=%s has_mh5tk=%s cookie_keys=%d long_login=%s renewal=[%s]",
         sess.token,
         uid,
         "cookie2" in sess.cookies,
         "_m_h5_tk" in sess.cookies,
         len(sess.cookies),
+        long_login_state,
+        _summarize_renewal_cookies(sess.cookies),
     )
 
 
@@ -986,11 +1165,18 @@ async def qr_poll(session_token: str) -> dict[str, Any]:
     return {"status": sess.status}
 
 
-async def _try_http_refresh(cookie_raw: str, proxy_url: str | None, user_agent: str | None) -> tuple[str, str | None, str | None] | None:
-    """轻量 HTTP 续期：调用 passport.goofish.com/newlogin/silentHasLogin.do + 刷新 _m_h5_tk。"""
-    cookies = _parse_cookie_str(cookie_raw)
-    if not cookies:
+async def _try_http_refresh(
+    account_id: int,
+    cookie_raw: str,
+    proxy_url: str | None,
+    user_agent: str | None,
+) -> tuple[str, str | None, str | None, str] | None:
+    """轻量 HTTP 续期：对齐官方 plugin.js 双模式（ltl=true / skipSessionFilter=true&c2r=true）并刷新 _m_h5_tk。"""
+    raw_cookies = _parse_cookie_str(cookie_raw)
+    if not raw_cookies:
         return None
+    key_summary = _summarize_renewal_cookies(raw_cookies)
+    cookies = _strip_sdk_silent(raw_cookies)
     headers = {
         "User-Agent": user_agent or DEFAULT_UA,
         "Accept": "*/*",
@@ -1003,54 +1189,63 @@ async def _try_http_refresh(cookie_raw: str, proxy_url: str | None, user_agent: 
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-site",
     }
-    params = {
-        "documentReferer": "https://www.goofish.com/",
-        "appName": "xianyu",
-        "appEntrance": "xianyu_sdkSilent",
-        "fromSite": "0",
-        "ltl": "true",
-    }
-    try:
-        async with httpx.AsyncClient(
-            timeout=_HTTP_TIMEOUT, follow_redirects=False, proxy=proxy_url, cookies=cookies
-        ) as client:
-            resp = await client.post(API_SILENT_HAS_LOGIN, params=params, headers=headers)
-            s_status = (resp.headers.get("s_status") or "").strip().upper()
-            if s_status in ("STATUS_NOT_EXISTED", "STATUS_EXPIRED", "STATUS_INVALID"):
-                return None
-            if resp.status_code not in (200, 302, 303):
-                return None
-            body = resp.json() if resp.text else {}
-            content = body.get("content") if isinstance(body, dict) else None
-            data = content.get("data") if isinstance(content, dict) else None
-            if not isinstance(content, dict) or content.get("success") is not True or not isinstance(data, dict):
-                return None
-            if data.get("hasLogin") is False or data.get("resultCode") == 100:
-                return None
-            title_msg = str(data.get("titleMsg") or "")
-            if any(k in title_msg for k in ("失效", "重新登录", "过期", "未登录")):
-                return None
-            has_positive = (
-                data.get("hasLogin") is True
-                or bool(data.get("asyncUrls"))
-                or bool(data.get("redirectUrl"))
-                or bool(data.get("st"))
-                or data.get("resultCode") in (0, 200, 20000)
-                or s_status == "STATUS_OK"
-            )
-            if not has_positive:
-                return None
-            # 确认登录态真实有效后才合并 Set-Cookie，防止游客 cookie2 覆盖真实账号 Cookie
-            _merge_httpx_cookies(cookies, resp, client)
-            try:
-                await _prime_mh5tk(cookies, proxy_url)
-            except Exception:
-                pass
-            uid, nick = _extract_uid_and_nick(cookies)
-            if cookies.get("unb") and cookies.get("cookie2"):
-                return _marshal_cookies(cookies), uid, nick
-    except Exception as exc:
-        logger.debug("lightweight HTTP silentHasLogin refresh fallback: %s", exc)
+    modes = _choose_silent_refresh_modes(cookies)
+    attempt_notes: list[str] = []
+
+    for mode_name, params in modes:
+        try:
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT, follow_redirects=False, proxy=proxy_url, cookies=cookies
+            ) as client:
+                resp = await client.post(API_SILENT_HAS_LOGIN, params=params, headers=headers)
+                s_status = (resp.headers.get("s_status") or "").strip()
+                try:
+                    body = resp.json() if resp.text else {}
+                except Exception:
+                    body = {}
+                if _is_silent_has_login_authenticated(resp.status_code, s_status, body):
+                    # 确认登录态真实有效后才合并 Set-Cookie，防止游客 cookie2 覆盖真实账号 Cookie
+                    _merge_httpx_cookies(cookies, resp, client)
+                    data = (
+                        body.get("content", {}).get("data", {})
+                        if isinstance(body, dict) and isinstance(body.get("content"), dict)
+                        else {}
+                    )
+                    async_urls = data.get("asyncUrls") if isinstance(data, dict) else None
+                    if isinstance(async_urls, list):
+                        for aurl in async_urls[:4]:
+                            if isinstance(aurl, str) and _is_trusted_alibaba_https(aurl):
+                                try:
+                                    ar = await client.get(aurl, headers=headers)
+                                    _merge_httpx_cookies(cookies, ar, client)
+                                except Exception:
+                                    pass
+                    try:
+                        await _prime_mh5tk(cookies, proxy_url)
+                    except Exception:
+                        pass
+                    uid, nick = _extract_uid_and_nick(cookies)
+                    if cookies.get("unb") and cookies.get("cookie2"):
+                        return _marshal_cookies(cookies), uid, nick, mode_name
+                    attempt_notes.append(f"{mode_name}(authenticated_but_missing_unb_or_cookie2)")
+                else:
+                    content = body.get("content") if isinstance(body, dict) else None
+                    data = content.get("data") if isinstance(content, dict) else None
+                    rc = data.get("resultCode") if isinstance(data, dict) else None
+                    pf = data.get("processFinished") if isinstance(data, dict) else None
+                    tm = str(data.get("titleMsg") or "")[:40] if isinstance(data, dict) else ""
+                    attempt_notes.append(
+                        f"{mode_name}(http={resp.status_code},s_status={s_status},code={rc},finished={pf},msg={tm})"
+                    )
+        except Exception as exc:
+            attempt_notes.append(f"{mode_name}(err={exc})")
+
+    logger.warning(
+        "HTTP silentHasLogin refresh failed account_id=%d attempts=[%s] cookies=[%s]",
+        account_id,
+        "; ".join(attempt_notes),
+        key_summary,
+    )
     return None
 
 
@@ -1059,11 +1254,16 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
     global _active_sessions
     httpx_proxy, pw_proxy = await parse_proxy(req.proxy_url)
 
-    # 1. 优先尝试极速轻量 HTTP silentHasLogin.do 续期
-    http_res = await _try_http_refresh(req.cookie, httpx_proxy, req.user_agent)
+    # 1. 优先尝试极速轻量 HTTP silentHasLogin.do 双模式续期
+    http_res = await _try_http_refresh(req.account_id, req.cookie, httpx_proxy, req.user_agent)
     if http_res is not None:
-        cookie_str, uid, nick = http_res
-        logger.info("Session refreshed via silentHasLogin.do account_id=%d uid=%s", req.account_id, uid)
+        cookie_str, uid, nick, mode_name = http_res
+        logger.info(
+            "Session refreshed via silentHasLogin.do (%s) account_id=%d uid=%s",
+            mode_name,
+            req.account_id,
+            uid,
+        )
         return {
             "cookie": cookie_str,
             "xianyu_user_id": uid,
@@ -1079,6 +1279,7 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
 
     _active_sessions += 1
     ctx: BrowserContext | None = None
+    inspect_tasks: set[asyncio.Task[Any]] = set()
     try:
         browser = await _ensure_browser()
         ctx = await browser.new_context(
@@ -1086,25 +1287,98 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
             user_agent=req.user_agent or DEFAULT_UA,
             locale="zh-CN",
         )
+        # 注入 Cookie 前主动剔除 sdkSilent，防止 goofish-auto-login/plugin.js 触发 "request limit by fatigue" 跳过续登
+        input_kv = _parse_cookie_str(req.cookie)
         parsed_cookies = []
-        for seg in req.cookie.split(";"):
-            if "=" in seg:
-                k, v = seg.split("=", 1)
-                if k.strip():
-                    parsed_cookies.append({
-                        "name": k.strip(),
-                        "value": v.strip(),
-                        "domain": ".goofish.com",
-                        "path": "/",
-                    })
+        for k, v in _strip_sdk_silent(input_kv).items():
+            if k and v and v != '""' and v.lower() != "deleted":
+                parsed_cookies.append({
+                    "name": k,
+                    "value": v,
+                    "domain": ".goofish.com",
+                    "path": "/",
+                })
         if parsed_cookies:
             await ctx.add_cookies(parsed_cookies)
         page = await ctx.new_page()
+
+        silent_done = asyncio.Event()
+        login_ok = asyncio.Event()
+        silent_succeeded = False
+        pw_silent_logs: list[str] = []
+
+        async def _inspect_response(resp: Any) -> None:
+            nonlocal silent_succeeded
+            try:
+                url = resp.url or ""
+                if "passport.goofish.com/newlogin/silentHasLogin.do" in url:
+                    s_st = (resp.headers.get("s_status") or "").strip()
+                    try:
+                        body = await resp.json()
+                    except Exception:
+                        body = {}
+                    ok = _is_silent_has_login_authenticated(resp.status, s_st, body)
+                    content = body.get("content") if isinstance(body, dict) else None
+                    data = content.get("data") if isinstance(content, dict) else None
+                    rc = data.get("resultCode") if isinstance(data, dict) else None
+                    pf = data.get("processFinished") if isinstance(data, dict) else None
+                    pw_silent_logs.append(f"http={resp.status},s_status={s_st},code={rc},finished={pf},ok={ok}")
+                    if ok:
+                        silent_succeeded = True
+                    silent_done.set()
+                elif "mtop.taobao.idlemessage.pc.loginuser.get" in url:
+                    try:
+                        body = await resp.json()
+                    except Exception:
+                        body = {}
+                    ret_list = body.get("ret") if isinstance(body, dict) else None
+                    if isinstance(ret_list, list) and any("SUCCESS" in str(x) for x in ret_list):
+                        login_ok.set()
+            except Exception:
+                pass
+
+        def _on_response(r: Any) -> None:
+            url = getattr(r, "url", "") or ""
+            if (
+                "passport.goofish.com/newlogin/silentHasLogin.do" in url
+                or "mtop.taobao.idlemessage.pc.loginuser.get" in url
+            ):
+                task = asyncio.create_task(_inspect_response(r))
+                inspect_tasks.add(task)
+                task.add_done_callback(inspect_tasks.discard)
+
+        page.on("response", _on_response)
+
         im_url = GOOFISH_URL.rstrip("/") + "/im"
         await page.goto(im_url, wait_until="domcontentloaded", timeout=25_000)
-        await page.wait_for_timeout(3000)
+
+        # 官方 plugin.js 内部固定延迟 2000ms 后才请求 silentHasLogin.do，叠加跨海 JS 下载需给予充足等待窗口（最多 10 秒）
+        wait_silent = asyncio.create_task(silent_done.wait())
+        wait_login = asyncio.create_task(login_ok.wait())
+        try:
+            await asyncio.wait(
+                [wait_silent, wait_login],
+                timeout=10.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            wait_silent.cancel()
+            wait_login.cancel()
+
+        if silent_succeeded:
+            # 续登成功后官方 main.js 会触发 location.reload()，预留 2.5s 让新 Cookie 与页面落稳
+            await page.wait_for_timeout(2500)
+        elif not silent_done.is_set() and not login_ok.is_set():
+            await page.wait_for_timeout(1500)
+
         cookie_str, uid, nick = _extract_user_info_playwright(await ctx.cookies())
         if not cookie_str or not uid:
+            logger.warning(
+                "Playwright refresh produced no valid uid/cookie account_id=%d silent_events=[%s] input_cookies=[%s]",
+                req.account_id,
+                "; ".join(pw_silent_logs),
+                _summarize_renewal_cookies(input_kv),
+            )
             raise HTTPException(status_code=401, detail="cookie expired")
         # 实测续期后的 Cookie 是否真正通过闲鱼 loginuser.get 鉴权，防止返回假活的失效 Cookie
         kv = _parse_cookie_str(cookie_str)
@@ -1129,7 +1403,7 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
                 "sessionOption": "AutoLoginOnly",
             }
             async with httpx.AsyncClient(
-                timeout=_HTTP_TIMEOUT, follow_redirects=True, proxy=httpx_proxy, cookies=kv
+                timeout=_HTTP_TIMEOUT, follow_redirects=True, proxy=httpx_proxy, cookies=_strip_sdk_silent(kv)
             ) as client:
                 chk = await client.post(
                     API_LOGIN_USER,
@@ -1142,6 +1416,14 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
                 ret_list = body.get("ret") if isinstance(body, dict) else None
                 ret_str = " ".join(str(x) for x in ret_list) if isinstance(ret_list, list) else ""
                 if "FAIL_SYS_SESSION_EXPIRED" in ret_str or "NOT_LOGIN" in ret_str:
+                    logger.warning(
+                        "Playwright refresh verify failed account_id=%d uid=%s ret=%s silent_events=[%s] cookies=[%s]",
+                        req.account_id,
+                        uid,
+                        ret_str[:120],
+                        "; ".join(pw_silent_logs),
+                        _summarize_renewal_cookies(kv),
+                    )
                     raise HTTPException(status_code=401, detail="cookie expired")
                 data = body.get("data") if isinstance(body, dict) else None
                 if isinstance(data, dict) and data.get("userNick") and not nick:
@@ -1151,7 +1433,13 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
             raise
         except Exception as exc:
             logger.debug("post-playwright session verify skipped: %s", exc)
-        logger.info("Session refreshed via Playwright fallback account_id=%d uid=%s", req.account_id, uid)
+        logger.info(
+            "Session refreshed via Playwright fallback account_id=%d uid=%s silent_events=[%s] cookies=[%s]",
+            req.account_id,
+            uid,
+            "; ".join(pw_silent_logs),
+            _summarize_renewal_cookies(kv),
+        )
         return {
             "cookie": cookie_str,
             "xianyu_user_id": uid,
@@ -1159,6 +1447,10 @@ async def refresh_session(req: RefreshReq) -> dict[str, Any]:
             "expires_at_ms": int((time.time() + 7 * 86400) * 1000),
         }
     finally:
+        for t in list(inspect_tasks):
+            t.cancel()
+        if inspect_tasks:
+            await asyncio.gather(*inspect_tasks, return_exceptions=True)
         if ctx is not None:
             try:
                 await ctx.close()

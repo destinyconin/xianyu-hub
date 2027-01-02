@@ -1,4 +1,4 @@
-﻿; ============================================================================
+; ============================================================================
 ; Xianyu Hub Windows Desktop Local Edition — NSIS Unicode Installer Script
 ; ============================================================================
 Unicode True
@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.3"
+  !define APP_VERSION "0.1.4"
 !endif
 
 !ifndef DIST_BIN_DIR
